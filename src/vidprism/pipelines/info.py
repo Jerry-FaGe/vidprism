@@ -414,6 +414,7 @@ def run_info(
                     cid = int(view_data["cid"])
 
             # Fallback Bilibili player subtitles + chapter view_points (single `/x/player/wbi/v2` call).
+            need_login_subtitle: bool | None = None
             if include_subtitles and not subtitles_block["saved_path"] and bvid and cid:
                 player_res = client.fetch_player_info(
                     bvid,
@@ -421,6 +422,7 @@ def run_info(
                     include_subtitles=True,
                     preferred_lang=subtitle_lang,
                 )
+                need_login_subtitle = player_res.need_login_subtitle
                 if player_res.available_languages:
                     subtitles_block["available"] = True
                     subtitles_block["languages"] = player_res.available_languages[:10]
@@ -440,10 +442,19 @@ def run_info(
                 if not chapters and player_res.view_points:
                     chapters, chapters_truncated = _normalize_chapters(player_res.view_points)
 
-            if not subtitles_block["available"] and not cookies.active:
-                subtitles_block["auth_note"] = (
-                    "Bilibili AI subtitles typically require cookies; pass --cookies or use watch/listen/frames."
-                )
+            if not subtitles_block["available"]:
+                if need_login_subtitle is True:
+                    subtitles_block["login_required"] = True
+                    subtitles_block["auth_note"] = (
+                        "Bilibili indicates subtitles exist for this video, but login is required to fetch them. "
+                        "Pass --cookies / VIDPRISM_COOKIES (or use `bilibili-cli` if installed), or fall back to watch/listen/frames."
+                    )
+                elif need_login_subtitle is False:
+                    subtitles_block["login_required"] = False
+                elif not cookies.active:
+                    subtitles_block["auth_note"] = (
+                        "Bilibili subtitles typically require cookies; pass --cookies or use watch/listen/frames."
+                    )
 
             community_block = {}
 

@@ -116,6 +116,7 @@ def test_info_bilibili_mocked_enrichment_and_subtitle_caching(
                 json={
                     "code": 0,
                     "data": {
+                        "need_login_subtitle": False,
                         "subtitle": {"subtitles": []},
                         "view_points": [
                             {"type": 2, "from": 0, "to": 90, "content": "铺垫"},
@@ -165,7 +166,8 @@ def test_info_bilibili_mocked_enrichment_and_subtitle_caching(
         {"title": "告别", "start_sec": 90, "start_hms": "01:30", "end_hms": "04:03"},
     ]
     assert res["subtitles"]["available"] is False
-    assert "auth_note" in res["subtitles"]
+    assert res["subtitles"]["login_required"] is False
+    assert "auth_note" not in res["subtitles"]
     assert res["community"]["hot_comments"][0]["text"] == "神中神"
     assert res["community"]["danmaku_summary"]["total_fetched"] == 2
     assert res["community"]["danmaku_summary"]["top_keywords"] == ["泪目"]
@@ -200,6 +202,66 @@ def test_info_generic_chapters_truncation_and_thumbnail(monkeypatch: pytest.Monk
     assert len(res["chapters"]) == 30
     assert res["chapters_truncated"] is True
     assert res["chapters"][0] == {"title": "Chapter 1", "start_sec": 0, "start_hms": "00:00", "end_hms": "00:30"}
+
+
+def test_info_bilibili_login_required_subtitle_signal(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_extracted: dict[str, Any] = {
+        "raw": {
+            "title": "有字幕但需登录的视频",
+            "uploader": "UP",
+            "duration": 105,
+            "formats": [],
+            "subtitles": {},
+            "automatic_captions": {},
+        },
+        "parts": None,
+        "danmaku_url": None,
+    }
+    monkeypatch.setattr("vidprism.pipelines.info.extract_remote_info", lambda *a, **kw: fake_extracted)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "B3", "b_4": "B4"}})
+        if request.url.path == "/x/web-interface/nav":
+            return httpx.Response(
+                200,
+                json={
+                    "code": -101,
+                    "data": {
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                        }
+                    },
+                },
+            )
+        if request.url.path in {"/x/web-interface/wbi/view", "/x/web-interface/view"}:
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"aid": 123, "bvid": "BV176W46PE7c", "cid": 456, "pages": []}},
+            )
+        if request.url.path == "/x/player/wbi/v2":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"need_login_subtitle": True, "subtitle": {"subtitles": []}}},
+            )
+        return httpx.Response(200, json={"code": 0, "data": {}})
+
+    spec = resolve_target("BV176W46PE7c")
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with BilibiliClient(http_client=http) as bili_client:
+        res = run_info(
+            spec,
+            cookies=CookieConfig(),
+            comments_limit=0,
+            include_danmaku=False,
+            bili_client=bili_client,
+        )
+
+    assert res["subtitles"]["available"] is False
+    assert res["subtitles"]["login_required"] is True
+    assert "auth_note" in res["subtitles"]
+    assert "login is required" in res["subtitles"]["auth_note"]
 
 
 def test_cli_info_and_clean_yaml_json(sample_multiscene_mp4: Path) -> None:

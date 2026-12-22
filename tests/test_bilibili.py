@@ -238,6 +238,7 @@ def test_bilibili_fetch_player_info_returns_view_points() -> None:
                 json={
                     "code": 0,
                     "data": {
+                        "need_login_subtitle": True,
                         "subtitle": {"subtitles": []},
                         "view_points": [
                             {"type": 2, "from": 0, "to": 65, "content": "开场"},
@@ -252,5 +253,6 @@ def test_bilibili_fetch_player_info_returns_view_points() -> None:
     with BilibiliClient(http_client=http) as client:
         player = client.fetch_player_info("BV1TEST00001", 777)
 
+    assert player.need_login_subtitle is True
     assert len(player.view_points) == 2
     assert player.view_points[1]["content"] == "正片高潮"

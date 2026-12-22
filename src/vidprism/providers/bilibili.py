@@ -82,6 +82,7 @@ class PlayerFetchResult:
     subtitle_text: str = ""
     available_languages: list[str] = field(default_factory=list)
     view_points: list[dict[str, Any]] = field(default_factory=list)
+    need_login_subtitle: bool | None = None
 
 
 @dataclass(slots=True)
@@ -407,14 +408,16 @@ class BilibiliClient:
 
         raw_vps = data.get("view_points") or []
         view_points = [vp for vp in raw_vps if isinstance(vp, dict)] if isinstance(raw_vps, list) else []
+        raw_need_login = data.get("need_login_subtitle")
+        need_login_subtitle = raw_need_login if isinstance(raw_need_login, bool) else None
 
         if not include_subtitles:
-            return PlayerFetchResult(view_points=view_points)
+            return PlayerFetchResult(view_points=view_points, need_login_subtitle=need_login_subtitle)
 
         sub_block = data.get("subtitle") or {}
         sub_list = sub_block.get("subtitles") or []
         if not isinstance(sub_list, list) or not sub_list:
-            return PlayerFetchResult(view_points=view_points)
+            return PlayerFetchResult(view_points=view_points, need_login_subtitle=need_login_subtitle)
 
         langs: list[str] = []
         candidates: list[tuple[str, str, str]] = []
@@ -433,7 +436,7 @@ class BilibiliClient:
             candidates.append((lan, "ai" if is_ai else "soft", url))
 
         if not candidates:
-            return PlayerFetchResult(view_points=view_points)
+            return PlayerFetchResult(view_points=view_points, need_login_subtitle=need_login_subtitle)
 
         chosen = candidates[0]
         if preferred_lang and preferred_lang.lower() != "auto":
@@ -464,6 +467,7 @@ class BilibiliClient:
                     source=chosen[1],
                     available_languages=langs,
                     view_points=view_points,
+                    need_login_subtitle=need_login_subtitle,
                 )
             body = resp.json().get("body") or []
             lines: list[str] = []
@@ -481,6 +485,7 @@ class BilibiliClient:
                 subtitle_text="\n".join(lines),
                 available_languages=langs,
                 view_points=view_points,
+                need_login_subtitle=need_login_subtitle,
             )
         except Exception:
             return PlayerFetchResult(
@@ -488,6 +493,7 @@ class BilibiliClient:
                 source=chosen[1],
                 available_languages=langs,
                 view_points=view_points,
+                need_login_subtitle=need_login_subtitle,
             )
 
     def fetch_player_subtitles(

@@ -41,7 +41,8 @@ Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.
    ```bash
    vidprism info <target>
    ```
-2. **Inspect the returned clues** (`subtitles.available`, `metadata.duration_sec`, `chapters`, `community.danmaku_summary.high_energy_peaks`, `budget_hints`) and pick the right shelf for your profile and video type:
+2. **Inspect the returned clues** (`subtitles.available`, `subtitles.login_required`, `metadata.duration_sec`, `chapters`, `community.danmaku_summary.high_energy_peaks`, `budget_hints`) and pick the right shelf for your profile and video type:
+   - **Bilibili login-gated subtitles (`subtitles.login_required: true`)**: Subtitles exist on Bilibili but require cookies. If the user has `VIDPRISM_COOKIES` / `--cookies` (or `bilibili-cli` installed), fetch subtitles first; if `subtitles.login_required: false`, no soft subtitles exist — skip cookie prompts and go straight to media shelves.
    - **Speech / Lecture / Tutorial WITH soft subtitles**: Read `subtitles.saved_path` (or `excerpt`) first. Only escalate to `frames` for slides/code/charts, or `watch --start/--end` for specific visual demos.
    - **Speech / Podcast WITHOUT subtitles**:
      - Profile A/B → `vidprism listen <target>` (slice long videos with `--start`/`--end`, using `chapters` and `high_energy_peaks` when present).

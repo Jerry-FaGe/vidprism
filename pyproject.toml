@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vidprism"
+version = "0.1.0"
+description = "Multimodal video prism CLI + Agent Skill: refract videos into metadata, size-capped video, lightweight audio, or scene-change contact sheets."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+keywords = [
+    "video",
+    "ai-agent",
+    "multimodal",
+    "bilibili",
+    "cli",
+    "contact-sheet",
+    "yt-dlp",
+    "skill",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+]
+dependencies = [
+    "click>=8.1.0",
+    "httpx>=0.27.0",
+    "Pillow>=10.4.0",
+    "platformdirs>=4.2.0",
+    "PyYAML>=6.0.0",
+    "yt-dlp>=2025.1.0",
+]
+
+[project.optional-dependencies]
+ffmpeg = [
+    "imageio-ffmpeg>=0.5.1",
+]
+
+[dependency-groups]
+dev = [
+    "imageio-ffmpeg>=0.5.1",
+    "mypy>=1.13.0",
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+    "types-PyYAML>=6.0.12",
+]
+
+[project.scripts]
+vidprism = "vidprism.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vidprism"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "src"
+packages = ["vidprism"]
+check_untyped_defs = true
+disallow_untyped_defs = false
+warn_unused_ignores = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-m 'not smoke'"
+markers = [
+    "smoke: real-network and real-video end-to-end tests (run with: pytest -m smoke)",
+]

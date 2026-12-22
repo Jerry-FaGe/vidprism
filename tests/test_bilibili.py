@@ -1,0 +1,181 @@
+"""Unit tests for Bilibili WBI signing, danmaku XML peak summary, hot comments, and graceful degradation."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from vidprism.errors import ErrorCode
+from vidprism.providers.bilibili import BilibiliClient, summarize_danmaku_xml, wbi_sign
+
+
+def test_wbi_sign_deterministic() -> None:
+    query = wbi_sign({"bvid": "BV1SvUTzGEzD", "cid": 12345}, "ea1db124af3c7062474693fa704f4ff8", timestamp=1700000000)
+    assert "bvid=BV1SvUTzGEzD" in query
+    assert "cid=12345" in query
+    assert "wts=1700000000" in query
+    assert "&w_rid=" in query
+
+
+def test_summarize_danmaku_xml_peaks_and_keywords() -> None:
+    xml_body = """<?xml version="1.0" encoding="UTF-8"?>
+<i>
+  <d p="10.2,1,25,16777215,1700000000,0,u1,1">前方高能</d>
+  <d p="12.5,1,25,16777215,1700000001,0,u2,2">前方高能</d>
+  <d p="14.0,1,25,16777215,1700000002,0,u3,3">哈哈哈哈</d>
+  <d p="92.0,1,25,16777215,1700000003,0,u4,4">神转场</d>
+  <d p="95.0,1,25,16777215,1700000004,0,u5,5">神转场</d>
+  <d p="97.5,1,25,16777215,1700000005,0,u6,6">泪目</d>
+  <d p="98.0,1,25,16777215,1700000006,0,u7,7">神转场</d>
+  <d p="99.0,1,25,16777215,1700000007,0,u8,8">泪目</d>
+</i>
+"""
+    summary = summarize_danmaku_xml(xml_body, bucket_sec=15, max_peaks=3)
+    assert summary["total_fetched"] == 8
+    assert "神转场" in summary["top_keywords"]
+    assert "前方高能" in summary["top_keywords"]
+    assert "哈哈哈哈" not in summary["top_keywords"]  # stop phrase filtered
+    assert len(summary["high_energy_peaks"]) == 2
+    assert summary["high_energy_peaks"][1]["density"] == 5
+    assert summary["high_energy_peaks"][1]["samples"][0] == "神转场"
+
+
+def _mock_nav_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "code": -101,
+            "data": {
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                }
+            },
+        },
+    )
+
+
+def test_bilibili_client_hot_comments_success_with_spi_and_wbi() -> None:
+    seen_cookies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "DEV3_ABC", "b_4": "DEV4_XYZ"}})
+        if request.url.path == "/x/web-interface/nav":
+            seen_cookies.append(request.headers.get("cookie", ""))
+            return _mock_nav_response()
+        if request.url.path == "/x/v2/reply/wbi/main":
+            seen_cookies.append(request.headers.get("cookie", ""))
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "top": {
+                            "upper": {
+                                "member": {"uname": "UPTester", "mid": 999},
+                                "like": 1200,
+                                "content": {"message": "置顶说明：纯手工制作"},
+                            }
+                        },
+                        "replies": [
+                            {
+                                "member": {"uname": "ViewerA", "mid": 111},
+                                "like": 888,
+                                "content": {"message": "这个转场太神了"},
+                            }
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with BilibiliClient(http_client=http) as client:
+        res = client.fetch_hot_comments(aid=123456, up_mid=999, limit=5)
+
+    assert res.degraded is None
+    assert res.pinned_comment is not None
+    assert res.pinned_comment["is_up"] is True
+    assert res.pinned_comment["likes"] == 1200
+    assert len(res.hot_comments) == 1
+    assert res.hot_comments[0]["author"] == "ViewerA"
+    assert res.note is not None  # anonymous preview note
+    assert any("buvid3=DEV3_ABC" in hdr for hdr in seen_cookies)
+
+
+def test_bilibili_fallback_comments_sorted_and_drops_zero_like_spam() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "DEV3", "b_4": "DEV4"}})
+        if request.url.path == "/x/web-interface/nav":
+            return _mock_nav_response()
+        if request.url.path == "/x/v2/reply/wbi/main":
+            return httpx.Response(200, json={"code": -352, "message": "risk"})
+        if request.url.path == "/x/v2/reply":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "replies": [
+                            {"member": {"uname": "Low"}, "like": 9, "content": {"message": "普通评论"}},
+                            {"member": {"uname": "SpamAd"}, "like": 0, "content": {"message": "0赞广告贴"}},
+                            {"member": {"uname": "Top"}, "like": 27, "content": {"message": "高赞热评"}},
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with BilibiliClient(http_client=http) as client:
+        res = client.fetch_hot_comments(aid=123456, limit=5)
+
+    assert res.degraded is None
+    assert res.used_fallback is True
+    assert res.note is not None and "fallback" in res.note.lower()
+    # Sorted descending by likes, 0-like ad dropped because positively liked comments exist
+    assert [c["likes"] for c in res.hot_comments] == [27, 9]
+    assert res.hot_comments[0]["author"] == "Top"
+
+
+def test_bilibili_client_rate_limit_degrades_gracefully() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "DEV3", "b_4": "DEV4"}})
+        if request.url.path == "/x/web-interface/nav":
+            return _mock_nav_response()
+        if request.url.path in {"/x/v2/reply/wbi/main", "/x/v2/reply"}:
+            return httpx.Response(200, content=json.dumps({"code": -352, "message": "risk"}).encode())
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with BilibiliClient(http_client=http) as client:
+        res = client.fetch_hot_comments(aid=123456, limit=5)
+
+    assert res.pinned_comment is None
+    assert res.hot_comments == []
+    assert res.degraded is not None
+    assert res.degraded.component == "bilibili_comments"
+    assert res.degraded.code == ErrorCode.RATE_LIMITED
+    assert res.degraded.fallback is not None
+
+
+@pytest.mark.parametrize("code", [-101, -401])
+def test_bilibili_client_auth_required_degrades_gracefully(code: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "DEV3", "b_4": "DEV4"}})
+        if request.url.path == "/x/web-interface/nav":
+            return _mock_nav_response()
+        return httpx.Response(200, json={"code": code, "message": "auth"})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with BilibiliClient(http_client=http) as client:
+        res = client.fetch_hot_comments(aid=123456, limit=3)
+
+    assert res.degraded is not None
+    assert res.degraded.code == ErrorCode.AUTH_REQUIRED

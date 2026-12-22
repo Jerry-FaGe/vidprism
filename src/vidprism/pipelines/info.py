@@ -1,0 +1,410 @@
+"""Shelf 0 (`info`): Lightweight metadata, subtitles, Bilibili community signals, and budget hints."""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+from ..cache import get_video_cache_dir, resolve_output_dir, touch_cache_meta
+from ..errors import DegradedItem
+from ..media_tools import MediaTools, detect_media_tools
+from ..models import CookieConfig, StatusKind, TargetSpec, build_envelope
+from ..output import format_hms
+from ..providers.bilibili import BilibiliClient, summarize_danmaku_xml
+from ..providers.local import inspect_local_media
+from ..providers.ytdlp import (
+    _pick_subtitle_track,
+    extract_remote_info,
+    fetch_subtitle_text_from_tracks,
+    summarize_formats,
+)
+
+LONG_VIDEO_THRESHOLD_SEC = 1200.0
+DEFAULT_WATCH_CAP_MB = 80.0
+DESCRIPTION_MAX_CHARS = 600
+INLINE_SUBTITLE_MAX_CHARS = 3000
+EXCERPT_SUBTITLE_CHARS = 800
+_SAFE_LANG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _truncate_text(text: str | None, limit: int) -> tuple[str | None, bool]:
+    if not text:
+        return None, False
+    cleaned = text.strip()
+    if len(cleaned) <= limit:
+        return cleaned, False
+    return cleaned[:limit].rstrip() + "…", True
+
+
+def _format_upload_date(raw: Any) -> str | None:
+    if isinstance(raw, (int, float)) and raw > 0:
+        try:
+            return dt.datetime.fromtimestamp(float(raw), tz=dt.timezone.utc).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(raw, str) and re.fullmatch(r"\d{8}", raw):
+        return f"{raw[0:4]}-{raw[4:6]}-{raw[6:8]}"
+    return None
+
+
+def _compute_budget_hints(
+    *,
+    duration_sec: float | None,
+    has_soft_subtitles: bool,
+    streams_summary: dict[str, Any],
+    tools: MediaTools,
+    local_size_mb: float | None = None,
+) -> dict[str, Any]:
+    if duration_sec is None:
+        bucket = "unknown"
+    elif duration_sec <= 300:
+        bucket = "short"
+    elif duration_sec <= LONG_VIDEO_THRESHOLD_SEC:
+        bucket = "medium"
+    else:
+        bucket = "long"
+
+    # Estimate default watch size (<=720p stream if available, capped at 80 MB).
+    est_watch_mb: float | None = None
+    candidates = streams_summary.get("candidates") or []
+    for cand in candidates:
+        if (cand.get("height") or 9999) <= 720 and cand.get("est_mb") is not None:
+            est_watch_mb = min(DEFAULT_WATCH_CAP_MB, float(cand["est_mb"]))
+            break
+    if est_watch_mb is None and local_size_mb is not None:
+        est_watch_mb = min(DEFAULT_WATCH_CAP_MB, local_size_mb)
+    if est_watch_mb is None and duration_sec is not None:
+        # Rough 720p30 estimate (~1.5 Mbps) capped at 80 MB.
+        est_watch_mb = min(DEFAULT_WATCH_CAP_MB, round((1500.0 * duration_sec / 8.0) / 1024.0, 2))
+
+    est_listen_mb = (
+        round((64.0 * duration_sec / 8.0) / 1024.0, 2) if duration_sec is not None else None
+    )
+    est_frames_sheets = (
+        min(4, max(1, math.ceil(max(9, math.ceil(duration_sec / 10.0)) / 9.0)))
+        if duration_sec is not None and duration_sec > 0
+        else None
+    )
+
+    return {
+        "duration_bucket": bucket,
+        "has_soft_subtitles": has_soft_subtitles,
+        "est_watch_mb": est_watch_mb,
+        "est_listen_mb": est_listen_mb,
+        "est_frames_sheets": est_frames_sheets,
+        "long_video_guardrail": bool(duration_sec is not None and duration_sec > LONG_VIDEO_THRESHOLD_SEC),
+        "ffmpeg_available": tools.ffmpeg_available,
+        "ffmpeg_source": tools.ffmpeg_source,
+    }
+
+
+def _save_subtitle_file(
+    dest_dir: Path,
+    lang: str,
+    text: str,
+    *,
+    full_subtitles: bool,
+) -> tuple[str, int, str, bool]:
+    safe_lang = _SAFE_LANG_RE.sub("_", lang or "sub").strip("_") or "sub"
+    sub_path = dest_dir / f"subtitles_{safe_lang}.txt"
+    sub_path.write_text(text, encoding="utf-8")
+    char_count = len(text)
+    if full_subtitles or char_count <= INLINE_SUBTITLE_MAX_CHARS:
+        return str(sub_path), char_count, text, False
+    excerpt = (
+        text[:EXCERPT_SUBTITLE_CHARS].rstrip()
+        + "\n... (truncated; read full transcript from saved_path or pass --full-subtitles)"
+    )
+    return str(sub_path), char_count, excerpt, True
+
+
+def run_info(
+    target: TargetSpec,
+    *,
+    cookies: CookieConfig,
+    tools: MediaTools | None = None,
+    out_dir: Path | None = None,
+    comments_limit: int = 5,
+    include_danmaku: bool = True,
+    include_subtitles: bool = True,
+    subtitle_lang: str | None = None,
+    full_subtitles: bool = False,
+    verbose: bool = False,
+    bili_client: BilibiliClient | None = None,
+) -> dict[str, Any]:
+    """Execute Shelf 0 (`info`) for local or remote video targets."""
+    resolved_tools = detect_media_tools() if tools is None else tools
+    work_dir = (
+        resolve_output_dir(target.source.canonical_id, out_dir)
+        if out_dir is not None
+        else get_video_cache_dir(target.source.canonical_id, create=True)
+    )
+    touch_cache_meta(work_dir, target.source)
+
+    warnings: list[str] = list(target.warnings)
+    degraded: list[DegradedItem] = []
+
+    if target.source.kind == "local" and target.local_path is not None:
+        local_data = inspect_local_media(target.local_path, resolved_tools)
+        probe = local_data["probe"]
+        warnings.extend(local_data["warnings"])
+        degraded.extend(local_data["degraded"])
+        budget_hints = _compute_budget_hints(
+            duration_sec=probe.duration_sec,
+            has_soft_subtitles=bool(local_data["subtitles"]["available"]),
+            streams_summary=local_data["streams_summary"],
+            tools=resolved_tools,
+            local_size_mb=probe.size_mb,
+        )
+        payload: dict[str, Any] = {
+            "metadata": local_data["metadata"],
+            "streams_summary": local_data["streams_summary"],
+            "subtitles": local_data["subtitles"],
+            "budget_hints": budget_hints,
+            "cache_dir": str(work_dir),
+        }
+        status: StatusKind = "partial" if degraded else "ok"
+        return build_envelope(
+            "info",
+            status=status,
+            source=target.source,
+            payload=payload,
+            warnings=warnings,
+            degraded=degraded,
+        )
+
+    # Remote video extraction via yt-dlp.
+    assert target.source.url is not None
+    extracted = extract_remote_info(
+        target.source.url,
+        part=target.source.part,
+        cookies=cookies,
+        tools=resolved_tools,
+        verbose=verbose,
+    )
+    raw = extracted["raw"]
+    parts_info = extracted["parts"]
+    danmaku_url = extracted["danmaku_url"]
+
+    duration_sec: float | None = None
+    if isinstance(raw.get("duration"), (int, float)):
+        duration_sec = round(float(raw["duration"]), 2)
+
+    width = raw.get("width")
+    height = raw.get("height")
+    resolution = f"{int(width)}x{int(height)}" if width and height else None
+    fps = round(float(raw["fps"]), 2) if isinstance(raw.get("fps"), (int, float)) else None
+
+    desc_text, desc_truncated = _truncate_text(raw.get("description"), DESCRIPTION_MAX_CHARS)
+    tags = [str(t) for t in (raw.get("tags") or [])[:12] if t]
+
+    stats: dict[str, Any] = {}
+    if raw.get("view_count") is not None:
+        stats["views"] = int(raw["view_count"])
+    if raw.get("like_count") is not None:
+        stats["likes"] = int(raw["like_count"])
+    if raw.get("comment_count") is not None:
+        stats["comments"] = int(raw["comment_count"])
+
+    metadata: dict[str, Any] = {
+        "title": str(raw.get("title") or raw.get("fulltitle") or target.source.canonical_id),
+        "author": raw.get("uploader") or raw.get("channel"),
+        "author_id": str(raw.get("uploader_id") or raw.get("channel_id") or "") or None,
+        "published_at": _format_upload_date(raw.get("upload_date") or raw.get("timestamp")),
+        "duration_sec": duration_sec,
+        "duration_hms": format_hms(duration_sec) if duration_sec is not None else None,
+        "resolution": resolution,
+        "fps": fps,
+        "description": desc_text,
+        "tags": tags,
+    }
+    if desc_truncated:
+        metadata["description_truncated"] = True
+    if stats:
+        metadata["stats"] = stats
+
+    streams_summary = summarize_formats(raw.get("formats") or [], duration_sec)
+    if not metadata["resolution"] and streams_summary.get("best_video"):
+        bv = streams_summary["best_video"]
+        if bv.get("height"):
+            metadata["resolution"] = f"~{bv['height']}p"
+        if not metadata["fps"] and bv.get("fps"):
+            metadata["fps"] = bv["fps"]
+
+    # Subtitles via yt-dlp.
+    raw_subs = raw.get("subtitles") or {}
+    raw_auto = raw.get("automatic_captions") or {}
+    available_langs = [k for k in raw_subs if k.lower() != "danmaku"] + [
+        f"{k} (auto)" for k in raw_auto if k.lower() != "danmaku" and k not in raw_subs
+    ]
+    subtitles_block: dict[str, Any] = {
+        "available": bool(available_langs),
+        "languages": available_langs[:10],
+        "source": "none",
+        "saved_path": None,
+        "char_count": 0,
+        "excerpt": None,
+    }
+    if include_subtitles and available_langs:
+        chosen_lang, sub_source, tracks = _pick_subtitle_track(raw_subs, raw_auto, subtitle_lang)
+        subtitles_block["source"] = sub_source
+        if chosen_lang and tracks:
+            sub_text = fetch_subtitle_text_from_tracks(tracks)
+            if sub_text:
+                saved_path, char_count, excerpt, excerpt_trunc = _save_subtitle_file(
+                    work_dir, chosen_lang, sub_text, full_subtitles=full_subtitles
+                )
+                subtitles_block["saved_path"] = saved_path
+                subtitles_block["char_count"] = char_count
+                subtitles_block["excerpt"] = excerpt
+                if excerpt_trunc:
+                    subtitles_block["excerpt_truncated"] = True
+
+    # Layer 2: Thin read-only Bilibili community enrichment.
+    community_block: dict[str, Any] | None = None
+    if target.source.kind == "bilibili":
+        owns_client = bili_client is None
+        client = bili_client or BilibiliClient(cookie_config=cookies)
+        try:
+            if client.cookie_degraded is not None:
+                degraded.append(client.cookie_degraded)
+
+            aid = target.source.aid
+            cid: int | None = None
+            up_mid: int | None = None
+            bvid = target.source.bvid
+
+            # Fetch lightweight Bilibili view metadata for reliable aid/cid/pages/stats.
+            try:
+                view_data = client.fetch_view(bvid=bvid, aid=aid)
+            except Exception:
+                view_data = {}
+
+            if view_data:
+                if view_data.get("aid"):
+                    aid = int(view_data["aid"])
+                    target.source.aid = aid
+                if view_data.get("bvid") and not bvid:
+                    bvid = str(view_data["bvid"])
+                    target.source.bvid = bvid
+                owner = view_data.get("owner") or {}
+                if owner.get("mid"):
+                    up_mid = int(owner["mid"])
+                if owner.get("name") and not metadata.get("author"):
+                    metadata["author"] = str(owner["name"])
+                stat = view_data.get("stat") or {}
+                if stat:
+                    stats_dict = metadata.setdefault("stats", {})
+                    if stat.get("view") is not None:
+                        stats_dict["views"] = int(stat["view"])
+                    if stat.get("like") is not None:
+                        stats_dict["likes"] = int(stat["like"])
+                    if stat.get("danmaku") is not None:
+                        stats_dict["danmaku_count"] = int(stat["danmaku"])
+                pages = view_data.get("pages") or []
+                if isinstance(pages, list) and pages:
+                    page_idx = min(max(0, target.source.part - 1), len(pages) - 1)
+                    active_page = pages[page_idx]
+                    if isinstance(active_page, dict) and active_page.get("cid"):
+                        cid = int(active_page["cid"])
+                    if len(pages) > 1 and parts_info is None:
+                        parts_info = {
+                            "current": page_idx + 1,
+                            "total": len(pages),
+                            "items": [
+                                {
+                                    "part": int(p.get("page") or (i + 1)),
+                                    "title": str(p.get("part") or f"P{i + 1}"),
+                                    "duration_hms": format_hms(p.get("duration"))
+                                    if p.get("duration")
+                                    else None,
+                                }
+                                for i, p in enumerate(pages[:20])
+                                if isinstance(p, dict)
+                            ],
+                        }
+                if cid is None and view_data.get("cid"):
+                    cid = int(view_data["cid"])
+
+            # Fallback Bilibili player subtitles if yt-dlp found none.
+            if include_subtitles and not subtitles_block["saved_path"] and bvid and cid:
+                b_lang, b_source, b_text, b_langs = client.fetch_player_subtitles(
+                    bvid, cid, preferred_lang=subtitle_lang
+                )
+                if b_langs:
+                    subtitles_block["available"] = True
+                    subtitles_block["languages"] = b_langs[:10]
+                    subtitles_block["source"] = b_source
+                if b_lang and b_text:
+                    saved_path, char_count, excerpt, excerpt_trunc = _save_subtitle_file(
+                        work_dir, b_lang, b_text, full_subtitles=full_subtitles
+                    )
+                    subtitles_block["saved_path"] = saved_path
+                    subtitles_block["char_count"] = char_count
+                    subtitles_block["excerpt"] = excerpt
+                    if excerpt_trunc:
+                        subtitles_block["excerpt_truncated"] = True
+
+            if not subtitles_block["available"] and not cookies.active:
+                subtitles_block["auth_note"] = (
+                    "Bilibili AI subtitles typically require cookies; pass --cookies or use watch/listen/frames."
+                )
+
+            community_block = {}
+
+            # Hot comments & pinned comment.
+            if comments_limit > 0 and aid is not None:
+                c_res = client.fetch_hot_comments(aid, up_mid=up_mid, limit=comments_limit)
+                community_block["pinned_comment"] = c_res.pinned_comment
+                community_block["hot_comments"] = c_res.hot_comments
+                if c_res.note:
+                    community_block["comments_note"] = c_res.note
+                    warnings.append(c_res.note)
+                if c_res.degraded is not None:
+                    degraded.append(c_res.degraded)
+            elif comments_limit > 0:
+                community_block["pinned_comment"] = None
+                community_block["hot_comments"] = []
+
+            # Danmaku summary.
+            if include_danmaku and (cid or danmaku_url):
+                xml_text, dm_deg = client.fetch_danmaku_xml(cid, danmaku_url=danmaku_url)
+                if dm_deg is not None:
+                    degraded.append(dm_deg)
+                if xml_text:
+                    community_block["danmaku_summary"] = summarize_danmaku_xml(xml_text)
+        finally:
+            if owns_client:
+                client.close()
+
+    budget_hints = _compute_budget_hints(
+        duration_sec=duration_sec,
+        has_soft_subtitles=bool(subtitles_block["available"]),
+        streams_summary=streams_summary,
+        tools=resolved_tools,
+    )
+
+    payload = {
+        "metadata": metadata,
+        "streams_summary": streams_summary,
+        "subtitles": subtitles_block,
+        "budget_hints": budget_hints,
+        "cache_dir": str(work_dir),
+    }
+    if parts_info:
+        payload["parts"] = parts_info
+    if community_block is not None:
+        payload["community"] = community_block
+
+    final_status: StatusKind = "partial" if degraded else "ok"
+    return build_envelope(
+        "info",
+        status=final_status,
+        source=target.source,
+        payload=payload,
+        warnings=warnings,
+        degraded=degraded,
+    )

@@ -1,0 +1,91 @@
+---
+name: vidprism
+description: >
+  Multimodal video prism CLI for AI agents (Bilibili / B站 / BV / b23.tv, YouTube, generic video URLs,
+  and local video files). Always fetch lightweight metadata, subtitles, danmaku peaks, and comments first,
+  then selectively consume size-capped MP4 video, lightweight audio, or flexible scene-change contact sheets
+  based on your current host's actual file-reading capabilities (看视频 / 审片 / 抽帧拼图).
+tags:
+  - video
+  - multimodal
+  - bilibili
+  - b站
+  - youtube
+  - contact-sheet
+  - audio
+  - cli
+---
+
+# vidprism Skill
+
+Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.mkv`/`.mov`) into four agent-friendly shelves:
+- `info` (Shelf 0): metadata, stream estimates, subtitles, Bilibili danmaku high-energy peaks & hot comments, budget hints.
+- `watch` (Shelf 1): size-capped playable `.mp4` (`--max-mb 80`, `--start`/`--end` slicing, 20-min guardrail).
+- `listen` (Shelf 2): lightweight mono audio (`.m4a`/`.mp3`, ~4.8 MB per 10 min).
+- `frames` (Shelf 3): scene-change timestamped contact sheets (any `--grid COLS×ROWS`) + `--at` native-res frame zoom.
+
+## 1. Host Capability Self-Check (Do This First)
+
+**Model capability ≠ host tool capability.** Before picking a media shelf, inspect the file-reading tools actually declared in your current environment:
+
+| Host Profile | Declared File Input Capability | Shelves You Can Consume |
+|---|---|---|
+| **Profile A — Native Video + Audio** | Reads `.mp4` + `.m4a`/`.mp3` + images (e.g. Antigravity `read_file`, ~100 MB cap) | `info`, `watch` (`--max-mb 80`), `listen`, `frames` |
+| **Profile B — Audio + Image** | Reads audio + images, no `.mp4` video | `info`, `listen`, `frames` |
+| **Profile C — Image-Only** | Reads images only (e.g. local Codex `view_image`, image-only Read) | `info`, `frames` (sheets + `--at` zoom). **Never run `watch` to read `.mp4`.** |
+| **Profile D — Text-Only** | Text tools only | `info` (metadata, cached subtitles, danmaku peaks, hot comments) |
+
+## 2. Workflow: Start Light, Escalate on Demand
+
+1. **Always start with Shelf 0 (`info`)** (fast, works without `ffmpeg` or cookies):
+   ```bash
+   vidprism info <target>
+   ```
+2. **Inspect the returned clues** (`subtitles.available`, `metadata.duration_sec`, `community.danmaku_summary.high_energy_peaks`, `budget_hints`) and pick the right shelf for your profile and video type:
+   - **Speech / Lecture / Tutorial WITH soft subtitles**: Read `subtitles.saved_path` (or `excerpt`) first. Only escalate to `frames` for slides/code/charts, or `watch --start/--end` for specific visual demos.
+   - **Speech / Podcast WITHOUT subtitles**:
+     - Profile A/B → `vidprism listen <target>` (slice long videos with `--start`/`--end`).
+     - Profile C → `vidprism frames <target>` and note to the user that your host cannot ingest audio directly.
+   - **Visual-Heavy / Animation / MV / Gameplay / Desktop Film / Video Review (no soft subtitles, e.g. `BV1SvUTzGEzD`)**:
+     - Profile A (≤ 15–20 min) → `vidprism watch <target> --max-mb 80`, then read the output `.mp4` directly to experience visuals, editing, music, and SFX together.
+     - Profile A (> 20 min) → Skim first with `vidprism frames <target>` + `high_energy_peaks`, then `vidprism watch <target> --start MM:SS --end MM:SS` on key segments.
+     - Profile C → `vidprism frames <target> --grid 3x3` (or `4x3` / `5x4` for dense coverage) to scan the full arc, then `vidprism frames <target> --at 01:42,02:36` to zoom into tiny text or hard subtitles.
+   - **Local video review (`./cut.mp4`)**: Same workflow works completely offline.
+
+## 3. Command Quick Reference
+
+All commands default to token-efficient **YAML** on stdout (pass `--json` when strict JSON is needed). Artifacts are cached under the OS user cache dir — never polluting the working repo.
+
+```bash
+# Shelf 0: Inspect first (supports BV/av, b23.tv, full URL, local file, -p N for multi-P)
+vidprism info BV1SvUTzGEzD
+vidprism info "https://b23.tv/xxxxxx" -p 2 --full-subtitles
+
+# Shelf 1: Native video (default <= 80 MB, <= 720p, 20-min guardrail)
+vidprism watch BV1SvUTzGEzD --max-mb 80
+vidprism watch <long_url> --start 05:00 --end 09:30
+
+# Shelf 2: Lightweight mono audio (~4.8 MB / 10 min at 64k)
+vidprism listen <target> --bitrate 64k --start 00:00 --end 10:00
+
+# Shelf 3: Scene-change contact sheets (any COLS×ROWS grid up to 10x10) + native-res zoom
+vidprism frames <target> --grid 3x3 --max-sheets 4
+vidprism frames <target> --grid 4x3 --start 01:00 --end 04:00
+vidprism frames <target> --at 01:42 --at 02:36
+
+# Cache inspection & cleanup
+vidprism clean --dry-run
+vidprism clean --older-than 7
+```
+
+## 4. Guardrails, Degradation & Cookie Etiquette
+
+- **Install**: `uv tool install "vidprism[ffmpeg]"` (bundles `ffmpeg` via `imageio-ffmpeg`) or `uvx --from "vidprism[ffmpeg]" vidprism ...`.
+- **Degraded output (`status: partial` or `error`)**: Always read `degraded[].code` and `degraded[].fallback`.
+  - `FFMPEG_MISSING` (exit `3`): `info` still works; suggest `uv tool install "vidprism[ffmpeg]"` or system `ffmpeg` install from `install_hint`.
+  - `LONG_VIDEO_GUARDRAIL` (exit `4`): Narrow with `--start`/`--end`, or skim via `frames`/`listen` (only use `--allow-long` when truly needed).
+  - `RATE_LIMITED` / `AUTH_REQUIRED` on Bilibili comments or AI subtitles: Report clearly; never silently scrape browser cookies. Only pass `--cookies <cookies.txt>` or `--cookies-from-browser <browser>` when the user provides or explicitly authorizes it.
+
+## 5. Soft Collaboration with `bilibili-cli`
+
+`vidprism` intentionally focuses on **multimodal video consumption**, not platform browsing or write actions. If `bili` (`jackwener/bilibili-cli`) is also installed on this machine and the user asks to search Bilibili, browse UP feeds/dynamics/favorites, or fetch full authenticated community views without manually exporting cookies, use `bili` for discovery and pass the resulting `BV` ID to `vidprism` to watch, listen, or inspect frames. When `bili` is not installed, `vidprism` handles viewing end-to-end on its own.

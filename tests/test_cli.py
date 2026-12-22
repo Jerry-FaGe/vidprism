@@ -1,0 +1,127 @@
+"""End-to-end CLI runner tests covering all 5 commands, exit codes, and structured degradation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from vidprism.cli import cli
+from vidprism.errors import ErrorCode, ExitCode
+from vidprism.media_tools import MediaTools
+
+
+def test_cli_full_local_workflow_and_clean(sample_multiscene_mp4: Path, tmp_path: Path) -> None:
+    runner = CliRunner()
+
+    # 1. info (default YAML)
+    r_info = runner.invoke(cli, ["info", str(sample_multiscene_mp4)])
+    assert r_info.exit_code == 0
+    info_data = yaml.safe_load(r_info.output)
+    assert info_data["status"] == "ok"
+    assert info_data["command"] == "info"
+    assert info_data["budget_hints"]["ffmpeg_available"] is True
+
+    # 2. watch with clip and --json
+    r_watch = runner.invoke(
+        cli,
+        ["watch", str(sample_multiscene_mp4), "--max-mb", "1.0", "--start", "00:01", "--end", "00:06", "--json"],
+    )
+    assert r_watch.exit_code == 0
+    watch_data = json.loads(r_watch.output)
+    assert watch_data["status"] == "ok"
+    assert Path(watch_data["artifact"]["path"]).is_file()
+    assert watch_data["artifact"]["size_mb"] <= 1.0
+
+    # 3. listen
+    r_listen = runner.invoke(
+        cli,
+        ["listen", str(sample_multiscene_mp4), "--bitrate", "48k", "--start", "0", "--end", "5", "--json"],
+    )
+    assert r_listen.exit_code == 0
+    listen_data = json.loads(r_listen.output)
+    assert Path(listen_data["artifact"]["path"]).is_file()
+
+    # 4. frames (flexible grid 4x2 + explicit --out)
+    out_dir = tmp_path / "custom_out"
+    r_frames = runner.invoke(
+        cli,
+        ["frames", str(sample_multiscene_mp4), "--grid", "4x2", "--max-sheets", "1", "--out", str(out_dir), "--json"],
+    )
+    assert r_frames.exit_code == 0
+    frames_data = json.loads(r_frames.output)
+    assert frames_data["grid"] == "4x2"
+    assert Path(frames_data["sheets"][0]["path"]).parent == out_dir.resolve()
+
+    # 5. frames --at repeatable & comma-separated
+    r_at = runner.invoke(
+        cli,
+        ["frames", str(sample_multiscene_mp4), "--at", "00:02,00:07", "--at", "10", "--json"],
+    )
+    assert r_at.exit_code == 0
+    at_data = json.loads(r_at.output)
+    assert at_data["mode"] == "single_frame"
+    assert len(at_data["frames"]) == 3
+
+    # 6. clean with --target matching url_ / arbitrary canonical_id
+    r_clean = runner.invoke(cli, ["clean", "--json"])
+    assert r_clean.exit_code == 0
+    clean_data = json.loads(r_clean.output)
+    assert clean_data["removed_count"] >= 1
+    assert clean_data["remaining_count"] == 0
+
+
+def test_cli_clean_target_matches_url_and_generic_canonical_id(isolated_cache_dir: Path) -> None:
+    runner = CliRunner()
+    url_dir = isolated_cache_dir / "url_deadbeef1234"
+    gen_dir = isolated_cache_dir / "example_abcdef123456"
+    url_dir.mkdir(parents=True)
+    gen_dir.mkdir(parents=True)
+    (url_dir / "a.bin").write_bytes(b"1234")
+    (gen_dir / "b.bin").write_bytes(b"5678")
+
+    r1 = runner.invoke(cli, ["clean", "--target", "url_deadbeef1234", "--json"])
+    assert r1.exit_code == 0
+    assert json.loads(r1.output)["removed_count"] == 1
+    assert not url_dir.exists()
+    assert gen_dir.exists()
+
+    r2 = runner.invoke(cli, ["clean", "--target", "example_abcdef123456", "--json"])
+    assert r2.exit_code == 0
+    assert json.loads(r2.output)["removed_count"] == 1
+    assert not gen_dir.exists()
+
+
+def test_cli_structured_error_outputs_never_print_traceback(
+    sample_multiscene_mp4: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = CliRunner()
+
+    # Invalid local file -> exit code 2 + structured YAML error
+    r_missing = runner.invoke(cli, ["info", "./no_such_video_xyz.mp4"])
+    assert r_missing.exit_code == int(ExitCode.USAGE)
+    assert "Traceback" not in r_missing.output
+    err = yaml.safe_load(r_missing.output)
+    assert err["status"] == "error"
+    assert err["degraded"][0]["code"] == ErrorCode.NOT_FOUND
+
+    # Long video guardrail -> exit code 4 + structured JSON error
+    r_guard = runner.invoke(cli, ["watch", str(sample_multiscene_mp4), "--max-duration", "3", "--json"])
+    assert r_guard.exit_code == int(ExitCode.RUNTIME_ERROR)
+    guard_err = json.loads(r_guard.output)
+    assert guard_err["status"] == "error"
+    assert guard_err["degraded"][0]["code"] == ErrorCode.LONG_VIDEO_GUARDRAIL
+
+    # Missing ffmpeg on frames -> exit code 3 + install_hint
+    missing_tools = MediaTools(ffmpeg_path=None, ffprobe_path=None, ffmpeg_source="missing")
+    monkeypatch.setattr("vidprism.pipelines.frames.detect_media_tools", lambda *a, **kw: missing_tools)
+    r_ff = runner.invoke(cli, ["frames", str(sample_multiscene_mp4), "--no-cache", "--json"])
+    assert r_ff.exit_code == int(ExitCode.MISSING_DEPENDENCY)
+    ff_err = json.loads(r_ff.output)
+    assert ff_err["status"] == "error"
+    assert ff_err["degraded"][0]["code"] == ErrorCode.FFMPEG_MISSING
+    assert "uv_extra" in ff_err["degraded"][0]["install_hint"]

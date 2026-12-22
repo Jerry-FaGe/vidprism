@@ -1,0 +1,150 @@
+"""Unit tests for Shelf 1 (`watch`): fast-path, size-capped transcoding, clipping, cache, and guardrails."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from vidprism.cache import get_video_cache_dir
+from vidprism.cookies import CookieConfig
+from vidprism.errors import ErrorCode, ExitCode, VidprismError
+from vidprism.media_tools import MediaTools, detect_media_tools, run_ffmpeg
+from vidprism.models import ClipRange
+from vidprism.pipelines.watch import run_watch
+from vidprism.target import resolve_target
+
+
+def test_watch_rejects_muted_cached_source_and_requires_audio(
+    sample_multiscene_mp4: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tools = detect_media_tools()
+    spec = resolve_target("BV1MUTEDTEST")
+    cache_dir = get_video_cache_dir(spec.source.canonical_id, create=True)
+    source_dir = cache_dir / "source"
+    source_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create a real video-only (no audio) MP4 pretending to be a poisoned `video_h720.mp4`.
+    poisoned = source_dir / "video_h720.mp4"
+    run_ffmpeg(
+        ["-y", "-i", str(sample_multiscene_mp4), "-an", "-c:v", "copy", str(poisoned)],
+        tools,
+        command="test",
+        reason="create muted test mp4",
+    )
+
+    download_called = False
+
+    def fake_download(url, dest_dir, *, pre_download_check=None, **kwargs):
+        nonlocal download_called
+        download_called = True
+        if pre_download_check:
+            pre_download_check(
+                {
+                    "duration": 12.0,
+                    "formats": [
+                        {"vcodec": "avc1", "acodec": "none"},
+                        {"vcodec": "none", "acodec": "mp4a"},
+                    ],
+                }
+            )
+        # Return proper muxed file with audio
+        good = dest_dir / "video_h720.mp4"
+        good.write_bytes(sample_multiscene_mp4.read_bytes())
+        return good, False
+
+    monkeypatch.setattr("vidprism.pipelines.watch.download_remote_media", fake_download)
+    res = run_watch(spec, cookies=CookieConfig(), max_mb=80.0)
+    assert download_called is True
+    assert res["artifact"]["audio_codec"] == "aac"
+
+    # Also ensure that if a download itself yields a muted file while remote has audio, watch fails cleanly!
+    def fake_bad_download(url, dest_dir, *, pre_download_check=None, **kwargs):
+        if pre_download_check:
+            pre_download_check(
+                {"duration": 12.0, "formats": [{"vcodec": "avc1", "acodec": "mp4a"}]}
+            )
+        bad = dest_dir / "video_h720.mp4"
+        run_ffmpeg(
+            ["-y", "-i", str(sample_multiscene_mp4), "-an", "-c:v", "copy", str(bad)],
+            tools,
+            command="test",
+            reason="create muted download mp4",
+        )
+        return bad, False
+
+    monkeypatch.setattr("vidprism.pipelines.watch.download_remote_media", fake_bad_download)
+    with pytest.raises(VidprismError) as exc_info:
+        run_watch(spec, cookies=CookieConfig(), max_mb=80.0, no_cache=True)
+    assert exc_info.value.code == ErrorCode.DOWNLOAD_FAILED
+
+
+def test_watch_local_fast_path_and_cache_reuse(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+    res1 = run_watch(spec, cookies=CookieConfig(), max_mb=80.0, max_height=720)
+    assert res1["status"] == "ok"
+    art1 = res1["artifact"]
+    assert Path(art1["path"]).is_file()
+    assert art1["size_mb"] <= 80.0
+    assert art1["transcoded"] is False
+    assert art1["cached"] is False
+
+    # Second identical call hits cache immediately
+    res2 = run_watch(spec, cookies=CookieConfig(), max_mb=80.0, max_height=720)
+    assert res2["artifact"]["cached"] is True
+    assert res2["artifact"]["path"] == art1["path"]
+
+
+def test_watch_local_clip_and_size_cap_transcode(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+    res = run_watch(
+        spec,
+        cookies=CookieConfig(),
+        max_mb=0.5,
+        max_height=240,
+        clip_range=ClipRange(start_sec=3.0, end_sec=8.0),
+    )
+    assert res["status"] == "ok"
+    art = res["artifact"]
+    assert art["transcoded"] is True
+    assert art["size_mb"] <= 0.5
+    assert art["duration_sec"] == pytest.approx(5.0, abs=0.8)
+    assert art["resolution"] is not None and art["resolution"].endswith("x240")
+    assert art["clip_range"]["label"] == "00:03-00:08"
+
+
+def test_watch_long_video_guardrail_and_override(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+
+    # Set max_duration_sec=5 on a 12s video -> guardrail should refuse!
+    with pytest.raises(VidprismError) as exc_info:
+        run_watch(spec, cookies=CookieConfig(), max_duration_sec=5.0, allow_long=False)
+    assert exc_info.value.code == ErrorCode.LONG_VIDEO_GUARDRAIL
+    assert exc_info.value.exit_code == ExitCode.RUNTIME_ERROR
+
+    # Passing --allow-long succeeds
+    res = run_watch(spec, cookies=CookieConfig(), max_duration_sec=5.0, allow_long=True)
+    assert res["status"] == "ok"
+
+
+def test_watch_missing_ffmpeg_degradation_on_clip(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+    missing_tools = MediaTools(ffmpeg_path=None, ffprobe_path=None, ffmpeg_source="missing")
+
+    # Fast-path local compliant MP4 without trim works even without ffmpeg!
+    fast_res = run_watch(spec, cookies=CookieConfig(), tools=missing_tools, max_mb=80.0, no_cache=True)
+    assert fast_res["status"] == "ok"
+    assert Path(fast_res["artifact"]["path"]).is_file()
+
+    # Clipping requires ffmpeg -> returns structured FFMPEG_MISSING
+    with pytest.raises(VidprismError) as exc_info:
+        run_watch(
+            spec,
+            cookies=CookieConfig(),
+            tools=missing_tools,
+            clip_range=ClipRange(start_sec=1.0, end_sec=4.0),
+            no_cache=True,
+        )
+    assert exc_info.value.code == ErrorCode.FFMPEG_MISSING
+    assert exc_info.value.exit_code == ExitCode.MISSING_DEPENDENCY

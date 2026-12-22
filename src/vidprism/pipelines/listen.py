@@ -1,0 +1,187 @@
+"""Shelf 2 (`listen`): Lightweight mono/stereo audio track extraction with optional slicing."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+from ..cache import find_cached_source, get_video_cache_dir, resolve_output_dir, touch_cache_meta
+from ..errors import ErrorCode, ExitCode, VidprismError
+from ..media_tools import MediaTools, detect_media_tools, probe_media, run_ffmpeg
+from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
+from ..output import format_hms
+from ..providers.ytdlp import download_remote_media
+
+AudioFormat = Literal["m4a", "mp3"]
+_BITRATE_RE = re.compile(r"^(\d+)[kK]$")
+
+
+def _parse_bitrate_kbps(bitrate: str) -> tuple[str, int]:
+    match = _BITRATE_RE.match((bitrate or "").strip())
+    if not match:
+        raise VidprismError(
+            f"Invalid --bitrate '{bitrate}'. Expected values like 32k, 48k, 64k, 96k, or 128k.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="listen",
+            exit_code=ExitCode.USAGE,
+        )
+    kbps = int(match.group(1))
+    if not (16 <= kbps <= 320):
+        raise VidprismError(
+            f"--bitrate must be between 16k and 320k, got {bitrate}.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="listen",
+            exit_code=ExitCode.USAGE,
+        )
+    return f"{kbps}k", kbps
+
+
+def _clip_tag(clip_range: ClipRange | None) -> str:
+    if clip_range is None:
+        return "full"
+    start_s = int(round(clip_range.start_sec))
+    end_s = int(round(clip_range.end_sec)) if clip_range.end_sec is not None else "end"
+    return f"{start_s}-{end_s}"
+
+
+def run_listen(
+    target: TargetSpec,
+    *,
+    cookies: CookieConfig,
+    tools: MediaTools | None = None,
+    out_dir: Path | None = None,
+    bitrate: str = "64k",
+    audio_format: AudioFormat = "m4a",
+    mono: bool = True,
+    max_mb: float = 40.0,
+    clip_range: ClipRange | None = None,
+    no_cache: bool = False,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Execute Shelf 2 (`listen`): export a compact mono/stereo audio file."""
+    norm_bitrate, kbps = _parse_bitrate_kbps(bitrate)
+    if clip_range is not None and clip_range.end_sec is not None and clip_range.end_sec <= clip_range.start_sec:
+        raise VidprismError(
+            "Clip end time must be greater than start time.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="listen",
+            exit_code=ExitCode.USAGE,
+        )
+
+    resolved_tools = detect_media_tools() if tools is None else tools
+    cache_dir = get_video_cache_dir(target.source.canonical_id, create=True)
+    output_dir = resolve_output_dir(target.source.canonical_id, out_dir)
+    touch_cache_meta(cache_dir, target.source)
+
+    warnings: list[str] = list(target.warnings)
+    channels = 1 if mono else 2
+    ch_tag = "mono" if mono else "stereo"
+    c_tag = _clip_tag(clip_range)
+    out_path = output_dir / f"listen_{norm_bitrate}_{ch_tag}_{c_tag}.{audio_format}"
+
+    # 1. Cache hit check.
+    if not no_cache and out_path.is_file() and out_path.stat().st_size > 0:
+        probe = probe_media(out_path, tools=resolved_tools)
+        return build_envelope(
+            "listen",
+            status="ok",
+            source=target.source,
+            payload={
+                "artifact": {
+                    "path": str(out_path),
+                    "format": audio_format,
+                    "size_mb": probe.size_mb,
+                    "duration_sec": probe.duration_sec,
+                    "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
+                    "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
+                    "bitrate": norm_bitrate,
+                    "channels": channels,
+                    "cached": True,
+                }
+            },
+            warnings=warnings,
+        )
+
+    # Audio encoding requires ffmpeg.
+    resolved_tools.require_ffmpeg("listen", "Audio extraction and encoding")
+
+    # 2. Acquire source (prefer local -> cached audio -> cached video -> remote audio-only download).
+    range_already_applied = False
+    if target.source.kind == "local" and target.local_path is not None:
+        src_path = target.local_path
+    else:
+        assert target.source.url is not None
+        cached_src = None
+        if not no_cache:
+            cached_src = find_cached_source(cache_dir, "audio")
+            if cached_src is None:
+                cached_video = find_cached_source(cache_dir, "video")
+                if cached_video is not None:
+                    v_probe = probe_media(cached_video, tools=resolved_tools)
+                    if not v_probe.probed or v_probe.has_audio:
+                        cached_src = cached_video
+        if cached_src is not None:
+            src_path = cached_src
+        else:
+            source_dir = cache_dir / "source"
+            dl_prefix = f"aclip_{c_tag}" if clip_range is not None else "audio_best"
+            src_path, range_already_applied = download_remote_media(
+                target.source.url,
+                source_dir,
+                prefix=dl_prefix,
+                format_selector="bestaudio[ext=m4a]/bestaudio/best",
+                cookies=cookies,
+                tools=resolved_tools,
+                merge_output_format=None,
+                clip_range=clip_range,
+                verbose=verbose,
+            )
+
+    # 3. Transcode via ffmpeg.
+    tmp_path = out_path.with_suffix(f".tmp.{audio_format}")
+    args: list[str] = ["-y"]
+    if clip_range is not None and not range_already_applied:
+        args.extend(["-ss", f"{clip_range.start_sec:.3f}"])
+    args.extend(["-i", str(src_path)])
+    if clip_range is not None and not range_already_applied and clip_range.end_sec is not None:
+        span = max(0.1, clip_range.end_sec - clip_range.start_sec)
+        args.extend(["-t", f"{span:.3f}"])
+
+    sample_rate = "24000" if (mono and kbps <= 64) else "44100"
+    args.extend(["-vn", "-ac", str(channels), "-ar", sample_rate])
+    if audio_format == "m4a":
+        args.extend(["-c:a", "aac", "-b:a", norm_bitrate, "-movflags", "+faststart"])
+    else:
+        args.extend(["-c:a", "libmp3lame", "-b:a", norm_bitrate])
+    args.append(str(tmp_path))
+
+    run_ffmpeg(args, resolved_tools, command="listen", reason="audio track encoding", timeout=600.0)
+    tmp_path.replace(out_path)
+
+    probe = probe_media(out_path, tools=resolved_tools)
+    if probe.size_mb > max_mb:
+        warnings.append(
+            f"Audio track ({probe.size_mb} MB) exceeded --max-mb {max_mb}; "
+            "consider --bitrate 32k or slicing with --start/--end."
+        )
+
+    return build_envelope(
+        "listen",
+        status="ok",
+        source=target.source,
+        payload={
+            "artifact": {
+                "path": str(out_path),
+                "format": audio_format,
+                "size_mb": probe.size_mb,
+                "duration_sec": probe.duration_sec,
+                "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
+                "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
+                "bitrate": norm_bitrate,
+                "channels": channels,
+                "cached": False,
+            }
+        },
+        warnings=warnings,
+    )

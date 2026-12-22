@@ -45,7 +45,7 @@ Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.
    - **Speech / Lecture / Tutorial WITH soft subtitles**: Read `subtitles.saved_path` (or `excerpt`) first. Only escalate to `frames` for slides/code/charts, or `watch --start/--end` for specific visual demos.
    - **Speech / Podcast WITHOUT subtitles**:
      - Profile A/B → `vidprism listen <target>` (slice long videos with `--start`/`--end`, using `chapters` and `high_energy_peaks` when present).
-     - Profile C → `vidprism frames <target>` and note to the user that your host cannot ingest audio directly.
+     - Profile C (or when your host/model omits audio input) → Skip `listen` unless you plan to feed the `.m4a` into a local ASR/transcription tool or audio analysis script; otherwise use `vidprism frames <target>` and tell the user audio cannot be heard directly.
    - **Visual-Heavy / Animation / MV / Gameplay / Desktop Film / Video Review (no soft subtitles, e.g. `BV1SvUTzGEzD`)**:
      - Profile A (≤ 15–20 min) → `vidprism watch <target> --max-mb 80`, then read the output `.mp4` directly to experience visuals, editing, music, and SFX together.
      - Profile A (> 20 min) → Use `chapters` + `high_energy_peaks` (and optionally `vidprism frames <target>`) to pinpoint key segments, then `vidprism watch <target> --start MM:SS --end MM:SS`.

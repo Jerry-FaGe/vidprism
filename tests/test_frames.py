@@ -12,11 +12,21 @@ from vidprism.errors import ErrorCode, ExitCode, VidprismError
 from vidprism.media_tools import MediaTools
 from vidprism.models import ClipRange
 from vidprism.pipelines.frames import (
+    _GUTTER,
     compute_desired_frame_count,
+    default_tile_width,
     run_frames,
     select_hybrid_timestamps,
 )
 from vidprism.target import resolve_target
+
+
+def test_default_tile_width_keeps_sheet_within_2048px() -> None:
+    for cols in range(1, 11):
+        tw = default_tile_width(cols)
+        assert tw % 2 == 0
+        canvas_w = _GUTTER + cols * (tw + _GUTTER)
+        assert canvas_w <= 2048
 
 
 def test_select_hybrid_timestamps_scene_and_gap_filling() -> None:

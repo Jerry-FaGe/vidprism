@@ -16,7 +16,7 @@ from .cache import clean_cache, get_cache_root
 from .cookies import resolve_cookies
 from .errors import DegradedItem, ErrorCode, ExitCode, VidprismError
 from .models import ClipRange, SourceInfo, build_envelope
-from .output import OutputFormat, emit_payload, parse_timecode
+from .output import OutputFormat, emit_payload, ensure_utf8_stdio, parse_timecode
 from .pipelines.frames import DEFAULT_SCENE_SETTLE_SEC, ImageFormat, run_frames
 from .pipelines.info import run_info
 from .pipelines.listen import AudioFormat, run_listen
@@ -401,4 +401,5 @@ def clean_cmd(
 
 
 def main() -> None:
+    ensure_utf8_stdio()
     cli()

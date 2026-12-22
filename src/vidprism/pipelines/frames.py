@@ -47,13 +47,16 @@ class SelectedFrame:
         return self.time_sec if self.seek_sec is None else self.seek_sec
 
 
+_MAX_DEFAULT_SHEET_WIDTH = 2048
+
+
 def default_tile_width(cols: int) -> int:
-    """Choose a balanced per-tile width for any flexible COLS×ROWS grid."""
+    """Choose a balanced per-tile width keeping default sheet width <= 2048px for any COLS×ROWS grid."""
     if cols <= 3:
         return 640
-    if cols == 4:
-        return 512
-    return max(256, min(480, (2400 // cols) - ((2400 // cols) % 2)))
+    raw = (_MAX_DEFAULT_SHEET_WIDTH - _GUTTER) // cols - _GUTTER
+    even = raw - (raw % 2)
+    return max(160, min(504, even))
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:

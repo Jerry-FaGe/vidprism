@@ -36,14 +36,29 @@ def format_payload(data: dict[str, Any], fmt: OutputFormat = "yaml") -> str:
     ).rstrip()
 
 
+def ensure_utf8_stdio() -> None:
+    """Force UTF-8 on stdout/stderr so Windows cp936/gbk pipes never emit mojibake."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def emit_payload(data: dict[str, Any], fmt: OutputFormat = "yaml") -> None:
-    """Write formatted payload strictly to stdout with UTF-8 safety on Windows."""
+    """Write formatted payload strictly to stdout as UTF-8."""
     rendered = format_payload(data, fmt=fmt) + "\n"
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower().replace("_", "-")
+    if enc not in {"utf-8", "utf8"} and hasattr(sys.stdout, "buffer"):
+        sys.stdout.buffer.write(rendered.encode("utf-8", errors="replace"))
+        sys.stdout.buffer.flush()
+        return
     try:
         sys.stdout.write(rendered)
         sys.stdout.flush()
     except UnicodeEncodeError:
-        # Fallback for legacy Windows codepages (e.g. cp936/cp1252) when PYTHONUTF8 is unset.
         sys.stdout.buffer.write(rendered.encode("utf-8", errors="replace"))
         sys.stdout.buffer.flush()
 

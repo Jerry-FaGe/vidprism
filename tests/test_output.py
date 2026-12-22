@@ -3,12 +3,48 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import yaml
 
 from vidprism.errors import ErrorCode, VidprismError
 from vidprism.output import format_filename_ts, format_hms, format_payload, parse_grid, parse_timecode
+
+
+def test_subprocess_emits_utf8_even_under_gbk_stdio(tmp_path: Path) -> None:
+    """Simulate Chinese Windows default cp936/gbk pipe and verify CLI still outputs valid UTF-8."""
+    env = os.environ.copy()
+    env.pop("PYTHONUTF8", None)
+    env["PYTHONIOENCODING"] = "gbk"
+    env["VIDPRISM_CACHE_DIR"] = str(tmp_path / "cache")
+
+    # 1. `--help` contains em-dash `—` which must decode cleanly as UTF-8.
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "vidprism", "--help"],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    help_text = help_proc.stdout.decode("utf-8")
+    assert "vidprism — Multimodal video prism CLI" in help_text
+
+    # 2. Structured JSON output with Chinese filename must be UTF-8, NOT GBK bytes.
+    zh_file = tmp_path / "测试中文视频.mp4"
+    zh_file.write_bytes(b"0" * 64)
+    info_proc = subprocess.run(
+        [sys.executable, "-m", "vidprism", "info", str(zh_file), "--json"],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert info_proc.returncode == 0
+    payload = json.loads(info_proc.stdout.decode("utf-8"))
+    assert payload["metadata"]["title"] == "测试中文视频"
 
 
 def test_format_payload_yaml_and_json() -> None:

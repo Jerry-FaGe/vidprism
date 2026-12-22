@@ -95,14 +95,35 @@ def test_info_bilibili_mocked_enrichment_and_subtitle_caching(
                         "aid": 98765,
                         "bvid": "BV1SvUTzGEzD",
                         "cid": 777,
+                        "pic": "http://i2.hdslb.com/bfs/archive/demo_cover.jpg",
                         "owner": {"mid": 42, "name": "测试UP"},
-                        "stat": {"view": 51000, "like": 4200, "danmaku": 120},
+                        "stat": {
+                            "view": 51000,
+                            "like": 4200,
+                            "coin": 666,
+                            "favorite": 1234,
+                            "share": 321,
+                            "reply": 88,
+                            "danmaku": 120,
+                        },
                         "pages": [{"page": 1, "cid": 777, "part": "正片", "duration": 243}],
                     },
                 },
             )
         if request.url.path == "/x/player/wbi/v2":
-            return httpx.Response(200, json={"code": 0, "data": {"subtitle": {"subtitles": []}}})
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "subtitle": {"subtitles": []},
+                        "view_points": [
+                            {"type": 2, "from": 0, "to": 90, "content": "铺垫"},
+                            {"type": 2, "from": 90, "to": 243, "content": "告别"},
+                        ],
+                    },
+                },
+            )
         if request.url.path == "/x/v2/reply/wbi/main":
             return httpx.Response(
                 200,
@@ -134,12 +155,51 @@ def test_info_bilibili_mocked_enrichment_and_subtitle_caching(
 
     assert res["status"] == "ok"
     assert res["metadata"]["title"] == "测试短片标题"
+    assert res["metadata"]["thumbnail"] == "https://i2.hdslb.com/bfs/archive/demo_cover.jpg"
+    assert res["metadata"]["stats"]["coins"] == 666
+    assert res["metadata"]["stats"]["favorites"] == 1234
+    assert res["metadata"]["stats"]["shares"] == 321
+    assert res["metadata"]["stats"]["comments"] == 88
+    assert res["chapters"] == [
+        {"title": "铺垫", "start_sec": 0, "start_hms": "00:00", "end_hms": "01:30"},
+        {"title": "告别", "start_sec": 90, "start_hms": "01:30", "end_hms": "04:03"},
+    ]
     assert res["subtitles"]["available"] is False
     assert "auth_note" in res["subtitles"]
     assert res["community"]["hot_comments"][0]["text"] == "神中神"
     assert res["community"]["danmaku_summary"]["total_fetched"] == 2
     assert res["community"]["danmaku_summary"]["top_keywords"] == ["泪目"]
     assert res["budget_hints"]["duration_bucket"] == "short"
+
+
+def test_info_generic_chapters_truncation_and_thumbnail(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_chapters = [
+        {"start_time": i * 30, "end_time": (i + 1) * 30, "title": f"Chapter {i + 1}"}
+        for i in range(35)
+    ]
+    fake_extracted: dict[str, Any] = {
+        "raw": {
+            "title": "Long Lecture",
+            "uploader": "Prof",
+            "duration": 1050,
+            "thumbnail": "https://i.ytimg.com/vi/abc/maxresdefault.jpg",
+            "chapters": fake_chapters,
+            "formats": [],
+            "subtitles": {},
+            "automatic_captions": {},
+        },
+        "parts": None,
+        "danmaku_url": None,
+    }
+    monkeypatch.setattr("vidprism.pipelines.info.extract_remote_info", lambda *a, **kw: fake_extracted)
+
+    spec = resolve_target("https://youtu.be/dQw4w9WgXcQ")
+    res = run_info(spec, cookies=CookieConfig())
+
+    assert res["metadata"]["thumbnail"] == "https://i.ytimg.com/vi/abc/maxresdefault.jpg"
+    assert len(res["chapters"]) == 30
+    assert res["chapters_truncated"] is True
+    assert res["chapters"][0] == {"title": "Chapter 1", "start_sec": 0, "start_hms": "00:00", "end_hms": "00:30"}
 
 
 def test_cli_info_and_clean_yaml_json(sample_multiscene_mp4: Path) -> None:

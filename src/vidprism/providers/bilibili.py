@@ -10,7 +10,7 @@ import time
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -71,6 +71,17 @@ def _clean_text(value: Any, max_len: int = 300) -> str:
     if len(cleaned) > max_len:
         return cleaned[: max_len - 1].rstrip() + "…"
     return cleaned
+
+
+@dataclass(slots=True)
+class PlayerFetchResult:
+    """Structured result from `/x/player/wbi/v2` (subtitles + chapter view_points in one call)."""
+
+    selected_lang: str | None = None
+    source: str = "none"
+    subtitle_text: str = ""
+    available_languages: list[str] = field(default_factory=list)
+    view_points: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -305,6 +316,28 @@ class BilibiliClient:
         top_reply = (data.get("top") or {}).get("upper") or (data.get("upper") or {}).get("top")
         if isinstance(top_reply, dict):
             pinned = _format_reply_item(top_reply, up_mid=up_mid)
+            if pinned is not None:
+                raw_sub_replies = top_reply.get("replies") or []
+                if isinstance(raw_sub_replies, list) and raw_sub_replies:
+                    formatted_subs: list[dict[str, Any]] = []
+                    seen_subs: set[tuple[str, str]] = set()
+                    for sub in raw_sub_replies:
+                        if not isinstance(sub, dict):
+                            continue
+                        sub_item = _format_reply_item(sub, up_mid=up_mid, max_len=240)
+                        if sub_item is None:
+                            continue
+                        key = (sub_item["author"], sub_item["text"])
+                        if key in seen_subs:
+                            continue
+                        seen_subs.add(key)
+                        formatted_subs.append(sub_item)
+                    if formatted_subs:
+                        formatted_subs.sort(
+                            key=lambda item: (1 if item.get("is_up") else 0, int(item.get("likes") or 0)),
+                            reverse=True,
+                        )
+                        pinned["replies"] = formatted_subs[:3]
 
         # Collect both `hots` (legacy reply endpoint) and `replies`, deduplicating cleanly.
         combined_raw: list[dict[str, Any]] = []
@@ -358,25 +391,30 @@ class BilibiliClient:
             used_fallback=used_fallback,
         )
 
-    def fetch_player_subtitles(
+    def fetch_player_info(
         self,
         bvid: str,
         cid: int,
+        *,
+        include_subtitles: bool = True,
         preferred_lang: str | None = None,
-    ) -> tuple[str | None, str, str, list[str]]:
-        """Attempt fetching Bilibili player subtitles via `/x/player/wbi/v2`.
-
-        Returns `(selected_lang, source_kind, normalized_text, available_languages)`.
-        """
+    ) -> PlayerFetchResult:
+        """Fetch Bilibili player metadata (`/x/player/wbi/v2`): subtitles and chapter `view_points` in one call."""
         try:
             data = self.signed_get(PLAYER_WBI_PATH, bvid=bvid, cid=cid)
         except BiliApiError:
-            return None, "none", "", []
+            return PlayerFetchResult()
+
+        raw_vps = data.get("view_points") or []
+        view_points = [vp for vp in raw_vps if isinstance(vp, dict)] if isinstance(raw_vps, list) else []
+
+        if not include_subtitles:
+            return PlayerFetchResult(view_points=view_points)
 
         sub_block = data.get("subtitle") or {}
         sub_list = sub_block.get("subtitles") or []
         if not isinstance(sub_list, list) or not sub_list:
-            return None, "none", "", []
+            return PlayerFetchResult(view_points=view_points)
 
         langs: list[str] = []
         candidates: list[tuple[str, str, str]] = []
@@ -395,7 +433,7 @@ class BilibiliClient:
             candidates.append((lan, "ai" if is_ai else "soft", url))
 
         if not candidates:
-            return None, "none", "", []
+            return PlayerFetchResult(view_points=view_points)
 
         chosen = candidates[0]
         if preferred_lang and preferred_lang.lower() != "auto":
@@ -421,7 +459,12 @@ class BilibiliClient:
         try:
             resp = self.http.get(chosen[2], headers={"User-Agent": HEADERS["User-Agent"]})
             if resp.status_code != 200:
-                return chosen[0], chosen[1], "", langs
+                return PlayerFetchResult(
+                    selected_lang=chosen[0],
+                    source=chosen[1],
+                    available_languages=langs,
+                    view_points=view_points,
+                )
             body = resp.json().get("body") or []
             lines: list[str] = []
             for row in body:
@@ -432,9 +475,30 @@ class BilibiliClient:
                     continue
                 ts = format_hms(float(row.get("from") or 0.0))
                 lines.append(f"[{ts}] {content}")
-            return chosen[0], chosen[1], "\n".join(lines), langs
+            return PlayerFetchResult(
+                selected_lang=chosen[0],
+                source=chosen[1],
+                subtitle_text="\n".join(lines),
+                available_languages=langs,
+                view_points=view_points,
+            )
         except Exception:
-            return chosen[0], chosen[1], "", langs
+            return PlayerFetchResult(
+                selected_lang=chosen[0],
+                source=chosen[1],
+                available_languages=langs,
+                view_points=view_points,
+            )
+
+    def fetch_player_subtitles(
+        self,
+        bvid: str,
+        cid: int,
+        preferred_lang: str | None = None,
+    ) -> tuple[str | None, str, str, list[str]]:
+        """Backward-compatible wrapper returning `(selected_lang, source, text, languages)`."""
+        res = self.fetch_player_info(bvid, cid, include_subtitles=True, preferred_lang=preferred_lang)
+        return res.selected_lang, res.source, res.subtitle_text, res.available_languages
 
     def fetch_danmaku_xml(self, cid: int | None, danmaku_url: str | None = None) -> tuple[str | None, DegradedItem | None]:
         """Download Bilibili danmaku XML (handles gzip/deflate encoding safely)."""
@@ -471,9 +535,14 @@ class BilibiliClient:
             )
 
 
-def _format_reply_item(item: dict[str, Any], *, up_mid: int | None = None) -> dict[str, Any] | None:
+def _format_reply_item(
+    item: dict[str, Any],
+    *,
+    up_mid: int | None = None,
+    max_len: int = 280,
+) -> dict[str, Any] | None:
     content = item.get("content") or {}
-    text = _clean_text(content.get("message"), max_len=280)
+    text = _clean_text(content.get("message"), max_len=max_len)
     if not text:
         return None
     member = item.get("member") or {}

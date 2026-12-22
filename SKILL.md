@@ -19,7 +19,7 @@ tags:
 # vidprism Skill
 
 Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.mkv`/`.mov`) into four agent-friendly shelves:
-- `info` (Shelf 0): metadata, stream estimates, subtitles, Bilibili danmaku high-energy peaks & hot comments, budget hints.
+- `info` (Shelf 0): metadata, chapters, stream estimates, subtitles, Bilibili danmaku high-energy peaks & hot/pinned comments, budget hints.
 - `watch` (Shelf 1): size-capped playable `.mp4` (`--max-mb 80`, `--start`/`--end` slicing, 20-min guardrail).
 - `listen` (Shelf 2): lightweight mono audio (`.m4a`/`.mp3`, ~4.8 MB per 10 min).
 - `frames` (Shelf 3): scene-change timestamped contact sheets (any `--grid COLS×ROWS`) + `--at` native-res frame zoom.
@@ -41,14 +41,14 @@ Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.
    ```bash
    vidprism info <target>
    ```
-2. **Inspect the returned clues** (`subtitles.available`, `metadata.duration_sec`, `community.danmaku_summary.high_energy_peaks`, `budget_hints`) and pick the right shelf for your profile and video type:
+2. **Inspect the returned clues** (`subtitles.available`, `metadata.duration_sec`, `chapters`, `community.danmaku_summary.high_energy_peaks`, `budget_hints`) and pick the right shelf for your profile and video type:
    - **Speech / Lecture / Tutorial WITH soft subtitles**: Read `subtitles.saved_path` (or `excerpt`) first. Only escalate to `frames` for slides/code/charts, or `watch --start/--end` for specific visual demos.
    - **Speech / Podcast WITHOUT subtitles**:
-     - Profile A/B → `vidprism listen <target>` (slice long videos with `--start`/`--end`).
+     - Profile A/B → `vidprism listen <target>` (slice long videos with `--start`/`--end`, using `chapters` and `high_energy_peaks` when present).
      - Profile C → `vidprism frames <target>` and note to the user that your host cannot ingest audio directly.
    - **Visual-Heavy / Animation / MV / Gameplay / Desktop Film / Video Review (no soft subtitles, e.g. `BV1SvUTzGEzD`)**:
      - Profile A (≤ 15–20 min) → `vidprism watch <target> --max-mb 80`, then read the output `.mp4` directly to experience visuals, editing, music, and SFX together.
-     - Profile A (> 20 min) → Skim first with `vidprism frames <target>` + `high_energy_peaks`, then `vidprism watch <target> --start MM:SS --end MM:SS` on key segments.
+     - Profile A (> 20 min) → Use `chapters` + `high_energy_peaks` (and optionally `vidprism frames <target>`) to pinpoint key segments, then `vidprism watch <target> --start MM:SS --end MM:SS`.
      - Profile C → `vidprism frames <target> --grid 3x3` (or `4x3` / `5x4` for dense coverage) to scan the full arc, then `vidprism frames <target> --at 01:42,02:36` to zoom into tiny text or hard subtitles.
    - **Local video review (`./cut.mp4`)**: Same workflow works completely offline.
 

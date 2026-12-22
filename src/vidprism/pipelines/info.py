@@ -7,6 +7,7 @@ import math
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..cache import get_video_cache_dir, resolve_output_dir, touch_cache_meta
 from ..errors import DegradedItem
@@ -27,7 +28,73 @@ DEFAULT_WATCH_CAP_MB = 80.0
 DESCRIPTION_MAX_CHARS = 600
 INLINE_SUBTITLE_MAX_CHARS = 3000
 EXCERPT_SUBTITLE_CHARS = 800
+MAX_CHAPTERS = 30
 _SAFE_LANG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_BILI_IMAGE_DOMAINS = ("hdslb.com", "biliimg.com")
+
+
+def _normalize_thumbnail_url(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    url = raw.strip()
+    if not url:
+        return None
+    if url.startswith("//"):
+        url = "https:" + url
+    if url.startswith("http://"):
+        host = (urlsplit(url).hostname or "").lower()
+        if any(host == d or host.endswith("." + d) for d in _BILI_IMAGE_DOMAINS):
+            url = "https://" + url[len("http://") :]
+    if not url.startswith(("https://", "http://")):
+        return None
+    return url
+
+
+def _normalize_chapters(
+    raw_items: Any,
+    *,
+    max_chapters: int = MAX_CHAPTERS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Normalize yt-dlp `chapters` or Bilibili `view_points` into compact chapter records."""
+    if not isinstance(raw_items, list) or not raw_items:
+        return [], False
+
+    normalized: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("content") or "").strip()
+        start_raw = item.get("start_time")
+        if start_raw is None:
+            start_raw = item.get("from")
+        end_raw = item.get("end_time")
+        if end_raw is None:
+            end_raw = item.get("to")
+        if not title or start_raw is None:
+            continue
+        try:
+            start_sec = round(max(0.0, float(start_raw)), 2)
+        except (ValueError, TypeError):
+            continue
+        entry: dict[str, Any] = {
+            "title": title[:120],
+            "start_sec": int(start_sec) if start_sec.is_integer() else start_sec,
+            "start_hms": format_hms(start_sec),
+        }
+        if end_raw is not None:
+            try:
+                end_sec = round(float(end_raw), 2)
+                if end_sec > start_sec:
+                    entry["end_hms"] = format_hms(end_sec)
+            except (ValueError, TypeError):
+                pass
+        normalized.append(entry)
+
+    if not normalized:
+        return [], False
+    normalized.sort(key=lambda c: float(c["start_sec"]))
+    truncated = len(normalized) > max_chapters
+    return normalized[:max_chapters], truncated
 
 
 def _truncate_text(text: str | None, limit: int) -> tuple[str | None, bool]:
@@ -221,10 +288,15 @@ def run_info(
         "description": desc_text,
         "tags": tags,
     }
+    thumbnail = _normalize_thumbnail_url(raw.get("thumbnail"))
+    if thumbnail:
+        metadata["thumbnail"] = thumbnail
     if desc_truncated:
         metadata["description_truncated"] = True
     if stats:
         metadata["stats"] = stats
+
+    chapters, chapters_truncated = _normalize_chapters(raw.get("chapters"))
 
     streams_summary = summarize_formats(raw.get("formats") or [], duration_sec)
     if not metadata["resolution"] and streams_summary.get("best_video"):
@@ -295,6 +367,10 @@ def run_info(
                     up_mid = int(owner["mid"])
                 if owner.get("name") and not metadata.get("author"):
                     metadata["author"] = str(owner["name"])
+                if not metadata.get("thumbnail"):
+                    bili_thumb = _normalize_thumbnail_url(view_data.get("pic"))
+                    if bili_thumb:
+                        metadata["thumbnail"] = bili_thumb
                 stat = view_data.get("stat") or {}
                 if stat:
                     stats_dict = metadata.setdefault("stats", {})
@@ -302,6 +378,14 @@ def run_info(
                         stats_dict["views"] = int(stat["view"])
                     if stat.get("like") is not None:
                         stats_dict["likes"] = int(stat["like"])
+                    if stat.get("coin") is not None:
+                        stats_dict["coins"] = int(stat["coin"])
+                    if stat.get("favorite") is not None:
+                        stats_dict["favorites"] = int(stat["favorite"])
+                    if stat.get("share") is not None:
+                        stats_dict["shares"] = int(stat["share"])
+                    if stat.get("reply") is not None:
+                        stats_dict["comments"] = int(stat["reply"])
                     if stat.get("danmaku") is not None:
                         stats_dict["danmaku_count"] = int(stat["danmaku"])
                 pages = view_data.get("pages") or []
@@ -329,24 +413,32 @@ def run_info(
                 if cid is None and view_data.get("cid"):
                     cid = int(view_data["cid"])
 
-            # Fallback Bilibili player subtitles if yt-dlp found none.
+            # Fallback Bilibili player subtitles + chapter view_points (single `/x/player/wbi/v2` call).
             if include_subtitles and not subtitles_block["saved_path"] and bvid and cid:
-                b_lang, b_source, b_text, b_langs = client.fetch_player_subtitles(
-                    bvid, cid, preferred_lang=subtitle_lang
+                player_res = client.fetch_player_info(
+                    bvid,
+                    cid,
+                    include_subtitles=True,
+                    preferred_lang=subtitle_lang,
                 )
-                if b_langs:
+                if player_res.available_languages:
                     subtitles_block["available"] = True
-                    subtitles_block["languages"] = b_langs[:10]
-                    subtitles_block["source"] = b_source
-                if b_lang and b_text:
+                    subtitles_block["languages"] = player_res.available_languages[:10]
+                    subtitles_block["source"] = player_res.source
+                if player_res.selected_lang and player_res.subtitle_text:
                     saved_path, char_count, excerpt, excerpt_trunc = _save_subtitle_file(
-                        work_dir, b_lang, b_text, full_subtitles=full_subtitles
+                        work_dir,
+                        player_res.selected_lang,
+                        player_res.subtitle_text,
+                        full_subtitles=full_subtitles,
                     )
                     subtitles_block["saved_path"] = saved_path
                     subtitles_block["char_count"] = char_count
                     subtitles_block["excerpt"] = excerpt
                     if excerpt_trunc:
                         subtitles_block["excerpt_truncated"] = True
+                if not chapters and player_res.view_points:
+                    chapters, chapters_truncated = _normalize_chapters(player_res.view_points)
 
             if not subtitles_block["available"] and not cookies.active:
                 subtitles_block["auth_note"] = (
@@ -396,6 +488,10 @@ def run_info(
     }
     if parts_info:
         payload["parts"] = parts_info
+    if chapters:
+        payload["chapters"] = chapters
+        if chapters_truncated:
+            payload["chapters_truncated"] = True
     if community_block is not None:
         payload["community"] = community_block
 

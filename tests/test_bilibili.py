@@ -179,3 +179,78 @@ def test_bilibili_client_auth_required_degrades_gracefully(code: int) -> None:
 
     assert res.degraded is not None
     assert res.degraded.code == ErrorCode.AUTH_REQUIRED
+
+
+def test_bilibili_pinned_comment_nested_replies_prioritize_up_and_cap_three() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "DEV3", "b_4": "DEV4"}})
+        if request.url.path == "/x/web-interface/nav":
+            return _mock_nav_response()
+        if request.url.path == "/x/v2/reply/wbi/main":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "top": {
+                            "upper": {
+                                "member": {"uname": "UPMaker", "mid": 999},
+                                "like": 500,
+                                "content": {"message": "置顶原评"},
+                                "replies": [
+                                    {"member": {"uname": "Fan1", "mid": 10}, "like": 50, "content": {"message": "普通回复A"}},
+                                    {"member": {"uname": "UPMaker", "mid": 999}, "like": 12, "content": {"message": "UP主追评：用的是minimax"}},
+                                    {"member": {"uname": "Fan2", "mid": 11}, "like": 120, "content": {"message": "高赞回复B"}},
+                                    {"member": {"uname": "Fan3", "mid": 12}, "like": 5, "content": {"message": "低赞回复C"}},
+                                ],
+                            }
+                        },
+                        "replies": [],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with BilibiliClient(http_client=http) as client:
+        res = client.fetch_hot_comments(aid=123456, up_mid=999, limit=5)
+
+    assert res.pinned_comment is not None
+    assert "replies" in res.pinned_comment
+    subs = res.pinned_comment["replies"]
+    assert len(subs) == 3
+    # UP author's follow-up comes first even with fewer likes than Fan2
+    assert subs[0]["is_up"] is True
+    assert "minimax" in subs[0]["text"]
+    assert [s["likes"] for s in subs[1:]] == [120, 50]
+
+
+def test_bilibili_fetch_player_info_returns_view_points() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "DEV3", "b_4": "DEV4"}})
+        if request.url.path == "/x/web-interface/nav":
+            return _mock_nav_response()
+        if request.url.path == "/x/player/wbi/v2":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "subtitle": {"subtitles": []},
+                        "view_points": [
+                            {"type": 2, "from": 0, "to": 65, "content": "开场"},
+                            {"type": 2, "from": 65, "to": 180, "content": "正片高潮"},
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with BilibiliClient(http_client=http) as client:
+        player = client.fetch_player_info("BV1TEST00001", 777)
+
+    assert len(player.view_points) == 2
+    assert player.view_points[1]["content"] == "正片高潮"

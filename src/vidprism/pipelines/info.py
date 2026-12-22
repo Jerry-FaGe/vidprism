@@ -447,14 +447,27 @@ def run_info(
                     subtitles_block["login_required"] = True
                     subtitles_block["auth_note"] = (
                         "Bilibili indicates subtitles exist for this video, but login is required to fetch them. "
-                        "Pass --cookies / VIDPRISM_COOKIES (or use `bilibili-cli` if installed), or fall back to watch/listen/frames."
+                        "Run `vidprism auth login` (or pass --cookies / log in via `bilibili-cli`), or fall back to watch/listen/frames."
                     )
                 elif need_login_subtitle is False:
                     subtitles_block["login_required"] = False
                 elif not cookies.active:
                     subtitles_block["auth_note"] = (
-                        "Bilibili subtitles typically require cookies; pass --cookies or use watch/listen/frames."
+                        "Bilibili subtitles typically require login; run `vidprism auth login` or use watch/listen/frames."
                     )
+
+            # Trigger 3: notify when Bilibili caps anonymous video streams at <= 480p.
+            best_vid = streams_summary.get("best_video") or {}
+            best_height = best_vid.get("height")
+            if (
+                not cookies.active
+                and isinstance(best_height, int)
+                and 0 < best_height <= 480
+            ):
+                warnings.append(
+                    f"Anonymous Bilibili stream is capped at {best_height}p; "
+                    "run `vidprism auth login` to unlock 720p/1080p for clearer video and frames."
+                )
 
             community_block = {}
 

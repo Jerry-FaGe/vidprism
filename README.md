@@ -40,7 +40,7 @@
    - 若无 `npx`（纯 Python 环境）：直接拉取 `https://raw.githubusercontent.com/Jerry-FaGe/vidprism/main/SKILL.md` 保存到 `~/.agents/skills/vidprism/SKILL.md`（Windows 为 `%USERPROFILE%\.agents\skills\vidprism\SKILL.md`）。
 4. **验收并汇报**：
    - 运行 `vidprism --version` 确认命令已在 `PATH` 中生效（若刚装完 `uv tool` 未生效，提示用户刷新终端或执行 `uv tool update-shell`）。
-   - 向用户汇报已安装版本、`ffmpeg` 来源方式与 Skill 安装路径；**不要在安装阶段主动读取或导出用户的浏览器 Cookie**。
+   - 向用户汇报已安装版本、`ffmpeg` 来源方式与 Skill 安装路径；同时温和告知用户：**不登录即可直接使用大部分功能**，若想进一步解锁 B 站 AI/CC 字幕、完整热评或更高画质，可按需选择现在或之后执行 `vidprism auth login` 扫码登录（如本机已登录 `bilibili-cli`，`vidprism` 会自动复用其凭据，无需重复扫码）。**不要在安装阶段强制登录或主动读取浏览器 Cookie。**
 
 </details>
 
@@ -102,6 +102,13 @@ vidprism frames BV1SvUTzGEzD --at 01:42 --at 02:36
 vidprism clean --dry-run
 vidprism clean --older-than 7
 vidprism clean
+
+# 可选：B 站登录管理（不登录也能用大部分功能；登录后解锁 AI/CC 字幕、完整热评与更高画质）
+vidprism auth status                       # 查看当前登录态与凭据来源
+vidprism auth login                        # 终端 B 站扫码登录（Agent 对话中可用 --no-wait + --poll）
+vidprism auth import ./cookies.txt         # 或导入 Netscape cookies.txt
+vidprism auth sync-bili                    # 将已登录态同步给 bilibili-cli 复用
+vidprism auth logout                       # 清除 vidprism 托管凭据（加 --all 一并清除 bilibili-cli）
 ```
 
 ---
@@ -109,8 +116,8 @@ vidprism clean
 ## 工程边界与安全设计
 
 - **`ffmpeg` 探测优先级**：`FFMPEG_PATH` → 系统 `PATH` → `imageio-ffmpeg`（`vidprism[ffmpeg]`）。未安装 `ffmpeg` 时，`info` 照常可用，媒体处理命令优雅降级返回退出码 `3` 及跨平台安装命令，绝不裸抛栈追踪。
-- **Cookie 默认匿名、显式启用**：`--cookies <cookies.txt>` → `VIDPRISM_COOKIES` → 显式 `--cookies-from-browser <browser>` → 匿名模式，默认绝不主动窥探浏览器数据库。
-- **与 [`bilibili-cli`](https://github.com/jackwener/bilibili-cli) 正交软协作**：`vidprism` 专注多模态看片，刻意不做扫码登录、全站搜索、动态与点赞投币；如本机同时装有 `bili`，Agent 可自然联动。
+- **登录态与 Cookie 优先级（默认安全、显式登录）**：`--cookies` → `VIDPRISM_COOKIES` → 显式 `--cookies-from-browser` → `vidprism` 托管凭据（`vidprism auth login` / `import`）→ 已有 `bilibili-cli` 凭据（`~/.bilibili-cli/credential.json` 自动复用）→ 匿名模式（随时可传 `--anonymous` 强制匿名）。默认绝不主动窥探浏览器数据库。
+- **与 [`bilibili-cli`](https://github.com/jackwener/bilibili-cli) 双向凭据互通与软协作**：`vidprism` 专注多模态看片，不做全站搜索、动态与点赞投币；如已用 `bili login` 登录，`vidprism` 自动复用其凭据；反之若本机装了 `bili` 且尚未登录，`vidprism auth login` 会自动同步（未装 `bili` 时不乱建目录，日后安装可运行 `vidprism auth sync-bili` 一键共享）。
 
 ---
 

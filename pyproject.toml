@@ -37,6 +37,7 @@ dependencies = [
     "Pillow>=10.4.0",
     "platformdirs>=4.2.0",
     "PyYAML>=6.0.0",
+    "qrcode>=7.4.0",
     "yt-dlp>=2025.1.0",
 ]
 

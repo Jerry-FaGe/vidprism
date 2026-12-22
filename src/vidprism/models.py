@@ -9,7 +9,7 @@ from typing import Any, Literal
 from .errors import DegradedItem
 
 SourceKind = Literal["bilibili", "youtube", "generic", "local"]
-CookieMode = Literal["none", "file", "env_file", "browser"]
+CookieMode = Literal["none", "file", "env_file", "browser", "managed", "bilibili_cli"]
 StatusKind = Literal["ok", "partial", "error"]
 
 

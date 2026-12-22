@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import sys
+import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -12,8 +13,18 @@ from typing import Any, Literal, TypeVar, cast
 import click
 
 from . import __version__
+from .auth import (
+    SyncPolicy,
+    finalize_bilibili_login,
+    get_auth_status_report,
+    import_cookies_from_file,
+    logout_managed_auth,
+    poll_bilibili_qr_once,
+    start_bilibili_qr_login,
+    sync_managed_to_bili_cli,
+)
 from .cache import clean_cache, get_cache_root
-from .cookies import resolve_cookies
+from .cookies import load_domain_cookies, resolve_cookies
 from .errors import DegradedItem, ErrorCode, ExitCode, VidprismError
 from .models import ClipRange, SourceInfo, build_envelope
 from .output import OutputFormat, emit_payload, ensure_utf8_stdio, parse_timecode
@@ -90,6 +101,12 @@ def _common_target_options(func: F) -> F:
         type=str,
         default=None,
         help="Explicitly read cookies from browser (e.g. chrome, edge, firefox). Never enabled by default.",
+    )(func)
+    func = click.option(
+        "--anonymous",
+        is_flag=True,
+        default=False,
+        help="Force anonymous mode, ignoring saved vidprism or bilibili-cli credentials.",
     )(func)
     func = click.option(
         "--out",
@@ -183,6 +200,7 @@ def info_cmd(
     part: int | None,
     cookies_file: Path | None,
     cookies_from_browser: str | None,
+    anonymous: bool,
     out_dir: Path | None,
     as_json: bool,
     as_yaml: bool,
@@ -190,7 +208,7 @@ def info_cmd(
 ) -> dict[str, Any]:
     """Shelf 0: Fetch compact metadata, subtitles, Bilibili danmaku/comments, and budget hints."""
     del as_json, as_yaml
-    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser)
+    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     return run_info(
         target_spec,
@@ -230,6 +248,7 @@ def watch_cmd(
     part: int | None,
     cookies_file: Path | None,
     cookies_from_browser: str | None,
+    anonymous: bool,
     out_dir: Path | None,
     as_json: bool,
     as_yaml: bool,
@@ -237,7 +256,7 @@ def watch_cmd(
 ) -> dict[str, Any]:
     """Shelf 1: Prepare a size-capped H.264/AAC MP4 for native video-capable hosts."""
     del as_json, as_yaml
-    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser)
+    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     clip_range = _build_clip_range(start, end)
     return run_watch(
@@ -278,6 +297,7 @@ def listen_cmd(
     part: int | None,
     cookies_file: Path | None,
     cookies_from_browser: str | None,
+    anonymous: bool,
     out_dir: Path | None,
     as_json: bool,
     as_yaml: bool,
@@ -285,7 +305,7 @@ def listen_cmd(
 ) -> dict[str, Any]:
     """Shelf 2: Export a lightweight audio track for audio-capable hosts or speech/podcast review."""
     del as_json, as_yaml
-    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser)
+    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     clip_range = _build_clip_range(start, end)
     fmt_choice = cast(AudioFormat, cast(Literal["m4a", "mp3"], audio_format.lower()))
@@ -332,6 +352,7 @@ def frames_cmd(
     part: int | None,
     cookies_file: Path | None,
     cookies_from_browser: str | None,
+    anonymous: bool,
     out_dir: Path | None,
     as_json: bool,
     as_yaml: bool,
@@ -339,7 +360,7 @@ def frames_cmd(
 ) -> dict[str, Any]:
     """Shelf 3: Generate scene-change timestamped contact sheets or `--at` high-res frames."""
     del as_json, as_yaml
-    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser)
+    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     clip_range = _build_clip_range(start, end)
     at_timestamps: list[float] = []
@@ -364,6 +385,227 @@ def frames_cmd(
         no_cache=no_cache,
         verbose=verbose,
     )
+
+
+@cli.group("auth")
+def auth_group() -> None:
+    """Manage optional Bilibili login and credential interop with bilibili-cli."""
+
+
+def _resolve_sync_policy(sync_bili: bool | None) -> SyncPolicy:
+    if sync_bili is True:
+        return "always"
+    if sync_bili is False:
+        return "never"
+    return "auto"
+
+
+@auth_group.command("status")
+@click.option("--cookies", "cookies_file", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Inspect a specific Netscape cookies.txt file.")
+@click.option("--cookies-from-browser", type=str, default=None, help="Inspect cookies from a specific browser.")
+@click.option("--anonymous", is_flag=True, default=False, help="Check status with anonymous mode forced.")
+@_common_output_options
+@_run_structured("auth")
+def auth_status_cmd(
+    cookies_file: Path | None,
+    cookies_from_browser: str | None,
+    anonymous: bool,
+    as_json: bool,
+    as_yaml: bool,
+    verbose: bool,
+) -> dict[str, Any]:
+    """Check current authentication source, account validity, and bilibili-cli sync status."""
+    del as_json, as_yaml, verbose
+    cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
+    cookies_dict, cookie_deg = load_domain_cookies(cookie_cfg, "bilibili.com")
+    report = get_auth_status_report(cookie_cfg, cookies_dict)
+    degraded = [cookie_deg] if cookie_deg is not None else []
+    return build_envelope(
+        "auth",
+        status="partial" if degraded else "ok",
+        payload={"action": "status", **report},
+        degraded=degraded,
+    )
+
+
+@auth_group.command("login")
+@click.option("--no-wait", is_flag=True, default=False, help="Generate QR PNG + qrcode_key and exit immediately (ideal for AI agent chats).")
+@click.option("--poll", "poll_key", type=str, default=None, help="Poll an existing qrcode_key returned by `vidprism auth login --no-wait`.")
+@click.option("--timeout", type=int, default=180, show_default=True, help="Maximum seconds to wait for QR scan in interactive mode.")
+@click.option("--sync-bili/--no-sync-bili", "sync_bili", default=None, help="Sync login to ~/.bilibili-cli/credential.json (default: auto when bilibili-cli is installed without credentials).")
+@_common_output_options
+@_run_structured("auth")
+def auth_login_cmd(
+    no_wait: bool,
+    poll_key: str | None,
+    timeout: int,
+    sync_bili: bool | None,
+    as_json: bool,
+    as_yaml: bool,
+    verbose: bool,
+) -> dict[str, Any]:
+    """Sign in to Bilibili via official Web QR code (optional; unlocks subtitles, full comments, and higher quality)."""
+    del as_json, as_yaml, verbose
+    if no_wait and poll_key:
+        raise VidprismError(
+            "Cannot combine --no-wait and --poll.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="auth",
+            exit_code=ExitCode.USAGE,
+        )
+    sync_policy = _resolve_sync_policy(sync_bili)
+
+    # Non-blocking step 2: poll an existing QR key once.
+    if poll_key:
+        poll_res = poll_bilibili_qr_once(poll_key.strip())
+        state = poll_res["state"]
+        if state == "success":
+            finalized = finalize_bilibili_login(
+                poll_res["cookies"],
+                ac_time_value=poll_res.get("ac_time_value", ""),
+                sync_policy=sync_policy,
+                qr_key=poll_key.strip(),
+            )
+            return build_envelope("auth", status="ok", payload={"action": "login", **finalized})
+        if state == "expired":
+            raise VidprismError(
+                poll_res["message"],
+                code=ErrorCode.AUTH_REQUIRED,
+                component="auth",
+                exit_code=ExitCode.RUNTIME_ERROR,
+                fallback="Run `vidprism auth login --no-wait` to generate a fresh QR code.",
+            )
+        return build_envelope(
+            "auth",
+            status="partial",
+            payload={
+                "action": "login",
+                "authenticated": False,
+                "state": state,
+                "qrcode_key": poll_key.strip(),
+                "message": poll_res["message"],
+                "next_command": f"vidprism auth login --poll {poll_key.strip()}",
+            },
+        )
+
+    # Generate QR session.
+    started = start_bilibili_qr_login()
+
+    # Non-blocking step 1: return PNG path & qrcode_key immediately for Agent UI display.
+    if no_wait:
+        return build_envelope(
+            "auth",
+            status="ok",
+            payload={
+                "action": "login",
+                "authenticated": False,
+                "state": "pending",
+                "qrcode_key": started["qrcode_key"],
+                "qr_image_path": started["qr_image_path"],
+                "qr_url": started["qr_url"],
+                "expires_in": started["expires_in"],
+                "next_command": f"vidprism auth login --poll {started['qrcode_key']}",
+                "instruction": "Scan the QR code with the Bilibili mobile app, confirm login, then run next_command.",
+            },
+        )
+
+    # Interactive terminal mode: render QR on stderr (stdout stays strictly structured YAML/JSON).
+    sys.stderr.write("\nScan this QR code with the Bilibili mobile app to sign in:\n")
+    sys.stderr.write(started["qr_ascii"] + "\n")
+    sys.stderr.write(f"QR image also saved to: {started['qr_image_path']}\n")
+    sys.stderr.flush()
+
+    deadline = time.monotonic() + max(10, timeout)
+    announced_scanned = False
+    while time.monotonic() < deadline:
+        poll_res = poll_bilibili_qr_once(started["qrcode_key"])
+        state = poll_res["state"]
+        if state == "success":
+            finalized = finalize_bilibili_login(
+                poll_res["cookies"],
+                ac_time_value=poll_res.get("ac_time_value", ""),
+                sync_policy=sync_policy,
+                qr_key=started["qrcode_key"],
+            )
+            return build_envelope("auth", status="ok", payload={"action": "login", **finalized})
+        if state == "expired":
+            raise VidprismError(
+                poll_res["message"],
+                code=ErrorCode.AUTH_REQUIRED,
+                component="auth",
+                exit_code=ExitCode.RUNTIME_ERROR,
+                fallback="Run `vidprism auth login` again to generate a fresh QR code.",
+            )
+        if state == "scanned" and not announced_scanned:
+            sys.stderr.write("QR scanned! Please tap Confirm on your phone...\n")
+            sys.stderr.flush()
+            announced_scanned = True
+        time.sleep(2.0)
+
+    raise VidprismError(
+        f"Bilibili QR login timed out after {timeout}s.",
+        code=ErrorCode.AUTH_REQUIRED,
+        component="auth",
+        exit_code=ExitCode.RUNTIME_ERROR,
+        fallback="Re-run `vidprism auth login` or use `--no-wait` + `--poll <key>` in agent chats.",
+    )
+
+
+@auth_group.command("import")
+@click.argument("cookies_file", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--sync-bili/--no-sync-bili", "sync_bili", default=None, help="Sync imported cookies to ~/.bilibili-cli/credential.json (default: auto).")
+@click.option("--no-verify", is_flag=True, default=False, help="Skip online verification against Bilibili nav API.")
+@_common_output_options
+@_run_structured("auth")
+def auth_import_cmd(
+    cookies_file: Path,
+    sync_bili: bool | None,
+    no_verify: bool,
+    as_json: bool,
+    as_yaml: bool,
+    verbose: bool,
+) -> dict[str, Any]:
+    """Import a Netscape cookies.txt file into vidprism's managed config directory."""
+    del as_json, as_yaml, verbose
+    sync_policy = _resolve_sync_policy(sync_bili)
+    result = import_cookies_from_file(
+        cookies_file,
+        sync_policy=sync_policy,
+        verify=not no_verify,
+    )
+    return build_envelope("auth", status="ok", payload={"action": "import", **result})
+
+
+@auth_group.command("sync-bili")
+@click.option("--force", is_flag=True, default=False, help="Overwrite existing ~/.bilibili-cli/credential.json if present.")
+@_common_output_options
+@_run_structured("auth")
+def auth_sync_bili_cmd(
+    force: bool,
+    as_json: bool,
+    as_yaml: bool,
+    verbose: bool,
+) -> dict[str, Any]:
+    """Sync vidprism's saved Bilibili login to ~/.bilibili-cli/credential.json for bilibili-cli reuse."""
+    del as_json, as_yaml, verbose
+    result = sync_managed_to_bili_cli(force=force)
+    return build_envelope("auth", status="ok", payload={"action": "sync-bili", **result})
+
+
+@auth_group.command("logout")
+@click.option("--all", "include_bili", is_flag=True, default=False, help="Also delete ~/.bilibili-cli/credential.json if present.")
+@_common_output_options
+@_run_structured("auth")
+def auth_logout_cmd(
+    include_bili: bool,
+    as_json: bool,
+    as_yaml: bool,
+    verbose: bool,
+) -> dict[str, Any]:
+    """Clear vidprism's managed login credentials."""
+    del as_json, as_yaml, verbose
+    result = logout_managed_auth(include_bili_cli=include_bili)
+    return build_envelope("auth", status="ok", payload={"action": "logout", **result})
 
 
 @cli.command("clean")

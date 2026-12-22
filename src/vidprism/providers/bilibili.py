@@ -309,7 +309,7 @@ class BilibiliClient:
                     component="bilibili_comments",
                     code=err.code,
                     message=err.message,
-                    fallback="Pass --cookies <cookies.txt> (or use `bilibili-cli` if installed) to fetch full Bilibili comments.",
+                    fallback="Run `vidprism auth login` (or pass --cookies / use `bilibili-cli`) to fetch full Bilibili comments.",
                 ),
             )
 
@@ -376,12 +376,12 @@ class BilibiliClient:
         if used_fallback:
             note = (
                 "Anonymous fallback preview (WBI comments restricted; legacy replies sorted by likes). "
-                "Pass --cookies or use `bilibili-cli` for full hot comments."
+                "Run `vidprism auth login` (or pass --cookies / use `bilibili-cli`) for full hot comments."
             )
         elif is_anonymous and len(hot_items) <= 3:
             note = (
                 "Anonymous Bilibili preview (limited reply count, sorted by likes). "
-                "Pass --cookies or use `bilibili-cli` for full hot comments."
+                "Run `vidprism auth login` (or pass --cookies / use `bilibili-cli`) for full hot comments."
             )
 
         return CommentsFetchResult(

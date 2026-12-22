@@ -42,7 +42,11 @@ Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.
    vidprism info <target>
    ```
 2. **Inspect the returned clues** (`subtitles.available`, `subtitles.login_required`, `metadata.duration_sec`, `chapters`, `community.danmaku_summary.high_energy_peaks`, `budget_hints`) and pick the right shelf for your profile and video type:
-   - **Bilibili login-gated subtitles (`subtitles.login_required: true`)**: Subtitles exist on Bilibili but require cookies. If the user has `VIDPRISM_COOKIES` / `--cookies` (or `bilibili-cli` installed), fetch subtitles first; if `subtitles.login_required: false`, no soft subtitles exist — skip cookie prompts and go straight to media shelves.
+   - **When to offer optional Bilibili login (`vidprism auth login`) — targeted triggers only**:
+     - `subtitles.login_required: true` (especially for talks/podcasts/lyrics or audio-less hosts): Bilibili has subtitles behind login. Offer `vidprism auth login` (or reuse `bilibili-cli`). If `login_required: false`, no soft subtitles exist — never nag for login.
+     - User specifically asks for full comment discussion / >3 hot comments, or anonymous comments hit `-352` / `RATE_LIMITED`.
+     - Anonymous Bilibili stream is capped `<= 480p` (blurry code/slides) or download hits HTTP 412/auth error.
+     - Otherwise, when anonymous mode already delivers clean media & info (e.g. `BV1SvUTzGEzD`), proceed directly without interrupting for login.
    - **Speech / Lecture / Tutorial WITH soft subtitles**: Read `subtitles.saved_path` (or `excerpt`) first. Only escalate to `frames` for slides/code/charts, or `watch --start/--end` for specific visual demos.
    - **Speech / Podcast WITHOUT subtitles**:
      - Profile A/B → `vidprism listen <target>` (slice long videos with `--start`/`--end`, using `chapters` and `high_energy_peaks` when present).
@@ -74,21 +78,31 @@ vidprism frames <target> --grid 3x3 --max-sheets 4
 vidprism frames <target> --grid 4x3 --start 01:00 --end 04:00
 vidprism frames <target> --at 01:42 --at 02:36
 
+# Optional Bilibili login & credential management (for chat agents, use two-step --no-wait + --poll)
+vidprism auth status
+vidprism auth login --no-wait              # Returns qr_image_path + qrcode_key immediately
+vidprism auth login --poll <qrcode_key>    # Finalizes login after user scans & confirms
+vidprism auth sync-bili                    # Share vidprism login with bilibili-cli
+vidprism auth logout
+
 # Cache inspection & cleanup
 vidprism clean --dry-run
 vidprism clean --older-than 7
 ```
 
-## 4. First-Run Setup, Guardrails & Cookie Etiquette
+## 4. First-Run Setup, Guardrails & Auth Etiquette
 
 - **If `vidprism` is not on `PATH` yet**:
   - Run ephemerally with zero install via `uvx`: `uvx --from "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git" vidprism <command> ...`
   - Or offer to install globally for the user: `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"` (bundles `ffmpeg` via `imageio-ffmpeg`; fallback `pipx`/`pip`).
+- **In-chat Bilibili QR login (non-blocking)**: Never run blocking `vidprism auth login` blindly in a chat turn. Run `vidprism auth login --no-wait`, show `qr_image_path` to the user (or share its path/image), wait for the user to scan & confirm on mobile Bilibili, then call `vidprism auth login --poll <qrcode_key>`.
 - **Degraded output (`status: partial` or `error`)**: Always read `degraded[].code` and `degraded[].fallback`.
   - `FFMPEG_MISSING` (exit `3`): `info` still works; suggest `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"` or system `ffmpeg` from `install_hint`.
   - `LONG_VIDEO_GUARDRAIL` (exit `4`): Narrow with `--start`/`--end`, or skim via `frames`/`listen` (only use `--allow-long` when truly needed).
-  - `RATE_LIMITED` / `AUTH_REQUIRED` on Bilibili comments or AI subtitles: Report clearly; never silently scrape browser cookies. Only pass `--cookies <cookies.txt>` or `--cookies-from-browser <browser>` when the user provides or explicitly authorizes it.
+  - `RATE_LIMITED` / `AUTH_REQUIRED`: Offer `vidprism auth login` (or user-provided `--cookies`). Never silently scrape browser cookie databases (`--cookies-from-browser` is strictly opt-in). Pass `--anonymous` to temporarily bypass saved credentials.
 
 ## 5. Soft Collaboration with `bilibili-cli`
 
-`vidprism` intentionally focuses on **multimodal video consumption**, not platform browsing or write actions. If `bili` (`jackwener/bilibili-cli`) is also installed on this machine and the user asks to search Bilibili, browse UP feeds/dynamics/favorites, or fetch full authenticated community views without manually exporting cookies, use `bili` for discovery and pass the resulting `BV` ID to `vidprism` to watch, listen, or inspect frames. When `bili` is not installed, `vidprism` handles viewing end-to-end on its own.
+`vidprism` intentionally focuses on **multimodal video consumption**, not platform browsing or write actions. If `bili` (`jackwener/bilibili-cli`) is also installed on this machine:
+- Use `bili` for Bilibili search, UP feeds/dynamics/favorites, or platform interactions, and pass the resulting `BV` ID to `vidprism` for multimodal viewing.
+- **Bidirectional credential reuse**: If the user already logged in with `bili login`, `vidprism` automatically reuses `~/.bilibili-cli/credential.json` with zero extra setup. Conversely, if `vidprism` is logged in and `bili` is not yet logged in, ask the user and run `vidprism auth sync-bili` so `bili` can reuse the session without scanning QR twice. When `bili` is not installed, `vidprism` works completely standalone.

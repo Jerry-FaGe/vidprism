@@ -1,4 +1,4 @@
-"""Safe, opt-in cookie resolution following vidprism's strict privacy priority chain."""
+"""Safe, opt-in cookie resolution with managed auth & bilibili-cli credential reuse."""
 
 from __future__ import annotations
 
@@ -8,24 +8,41 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .auth import (
+    bili_cli_data_to_cookies,
+    get_bili_cli_credential_path,
+    get_managed_cookies_path,
+    load_netscape_domain_cookies,
+    materialize_bili_cli_netscape_file,
+    read_bili_cli_credential,
+)
 from .errors import DegradedItem, ErrorCode, ExitCode, VidprismError
 from .models import CookieConfig
 
 ENV_COOKIES_VAR = "VIDPRISM_COOKIES"
+ENV_ANONYMOUS_VAR = "VIDPRISM_ANONYMOUS"
 
 
 def resolve_cookies(
     cookies_file: str | Path | None = None,
     cookies_from_browser: str | None = None,
+    *,
+    anonymous: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> CookieConfig:
     """Resolve cookie configuration in strict priority order:
-    1. Explicit `--cookies <path>`
-    2. `VIDPRISM_COOKIES` environment variable
-    3. Explicit `--cookies-from-browser <browser>`
-    4. Anonymous mode (never probes browser databases by default)
+    1. `--anonymous` / `VIDPRISM_ANONYMOUS=1` -> force anonymous mode
+    2. Explicit `--cookies <path>`
+    3. `VIDPRISM_COOKIES` environment variable
+    4. Explicit `--cookies-from-browser <browser>`
+    5. Managed `vidprism` credentials (`<user_config_dir>/vidprism/cookies.txt`)
+    6. Existing `bilibili-cli` credentials (`~/.bilibili-cli/credential.json`)
+    7. Anonymous mode (never probes browser databases by default)
     """
     environ = os.environ if env is None else env
+
+    if anonymous or (environ.get(ENV_ANONYMOUS_VAR) or "").strip().lower() in {"1", "true", "yes"}:
+        return CookieConfig(mode="none")
 
     if cookies_file:
         path = Path(cookies_file).expanduser().resolve()
@@ -35,7 +52,7 @@ def resolve_cookies(
                 code=ErrorCode.COOKIE_ERROR,
                 component="cookies",
                 exit_code=ExitCode.USAGE,
-                fallback="Provide a valid Netscape cookies.txt path, or omit --cookies to run anonymously.",
+                fallback="Provide a valid Netscape cookies.txt path, or run `vidprism auth login`.",
             )
         return CookieConfig(mode="file", file_path=path)
 
@@ -63,12 +80,21 @@ def resolve_cookies(
             )
         return CookieConfig(mode="browser", browser=browser)
 
+    managed_path = get_managed_cookies_path(environ)
+    if managed_path.is_file() and managed_path.stat().st_size > 0:
+        return CookieConfig(mode="managed", file_path=managed_path)
+
+    if read_bili_cli_credential(environ) is not None:
+        return CookieConfig(mode="bilibili_cli", file_path=get_bili_cli_credential_path(environ))
+
     return CookieConfig(mode="none")
 
 
 def load_domain_cookies(
     config: CookieConfig,
     domain_suffix: str = "bilibili.com",
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, str], DegradedItem | None]:
     """Load cookies matching `domain_suffix` for direct HTTP calls (e.g. Bilibili API).
 
@@ -79,18 +105,24 @@ def load_domain_cookies(
 
     suffix = domain_suffix.lower().lstrip(".")
 
-    if config.mode in {"file", "env_file"} and config.file_path is not None:
-        jar = http.cookiejar.MozillaCookieJar()
+    if config.mode in {"file", "env_file", "managed"} and config.file_path is not None:
         try:
-            jar.load(str(config.file_path), ignore_discard=True, ignore_expires=True)
+            return load_netscape_domain_cookies(config.file_path, suffix), None
         except Exception as exc:
             return {}, DegradedItem(
                 component="cookies",
                 code=ErrorCode.COOKIE_ERROR,
                 message=f"Failed to parse Netscape cookie file '{config.file_path}': {exc}",
-                fallback="Export cookies in standard Netscape cookies.txt format, or run anonymously.",
+                fallback="Re-run `vidprism auth login` or export standard Netscape cookies.txt.",
             )
-        return _extract_from_jar(jar, suffix), None
+
+    if config.mode == "bilibili_cli":
+        if suffix != "bilibili.com" and not suffix.endswith(".bilibili.com"):
+            return {}, None
+        data = read_bili_cli_credential(env)
+        if data is None:
+            return {}, None
+        return bili_cli_data_to_cookies(data), None
 
     if config.mode == "browser" and config.browser:
         try:
@@ -103,7 +135,7 @@ def load_domain_cookies(
                 component="cookies",
                 code=ErrorCode.COOKIE_ERROR,
                 message=f"Could not read cookies from browser '{config.browser}': {exc}",
-                fallback="Export a Netscape cookies.txt file and pass --cookies <path>, or omit browser cookies to run anonymously.",
+                fallback="Run `vidprism auth login` (QR code) or pass --cookies <cookies.txt>.",
             )
 
     return {}, None
@@ -119,12 +151,20 @@ def _extract_from_jar(jar: http.cookiejar.CookieJar, suffix: str) -> dict[str, s
     return result
 
 
-def ytdlp_cookie_options(config: CookieConfig) -> dict[str, Any]:
+def ytdlp_cookie_options(
+    config: CookieConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Build yt-dlp options dict for the resolved cookie strategy."""
-    if config.mode in {"file", "env_file"} and config.file_path is not None:
+    if config.mode in {"file", "env_file", "managed"} and config.file_path is not None:
         return {"cookiefile": str(config.file_path)}
+    if config.mode == "bilibili_cli":
+        bridge = materialize_bili_cli_netscape_file(env)
+        if bridge is not None:
+            return {"cookiefile": str(bridge)}
+        return {}
     if config.mode == "browser" and config.browser:
-        # yt-dlp expects a tuple like ("chrome",) or ("chrome", "Default") if profile given via browser:profile.
         parts = [p for p in config.browser.split(":", 1) if p]
         return {"cookiesfrombrowser": tuple(parts)}
     return {}

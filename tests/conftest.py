@@ -11,10 +11,12 @@ from vidprism.media_tools import detect_media_tools, run_ffmpeg
 
 @pytest.fixture(autouse=True)
 def isolated_cache_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Ensure unit tests never touch the user's real OS cache directory."""
+    """Ensure unit tests never touch the user's real OS cache, config, or bilibili-cli credentials."""
     cache_dir = tmp_path / "vidprism_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("VIDPRISM_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("VIDPRISM_CONFIG_DIR", str(tmp_path / "vidprism_config"))
+    monkeypatch.setenv("VIDPRISM_BILI_CLI_DIR", str(tmp_path / "bili_cli_empty"))
     return cache_dir
 
 

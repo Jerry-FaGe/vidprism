@@ -40,7 +40,7 @@ Please follow the installation instructions at https://github.com/Jerry-FaGe/vid
    - Without `npx`: fetch `https://raw.githubusercontent.com/Jerry-FaGe/vidprism/main/SKILL.md` and save it to `~/.agents/skills/vidprism/SKILL.md`.
 4. **Verify & report**:
    - Run `vidprism --version` (if `uv tool` bin dir is not yet on `PATH`, suggest `uv tool update-shell` or restarting the shell).
-   - Report the installed version, `ffmpeg` source, and skill path to the user. **Never probe or extract browser cookies during installation.**
+   - Report the installed version, `ffmpeg` source, and skill path to the user. Gently let them know that **most features work anonymously out of the box**, and they can optionally sign in via `vidprism auth login` now or later to unlock Bilibili AI/CC subtitles, full hot comments, and higher quality (if `bilibili-cli` is already logged in, `vidprism` reuses it automatically). **Never force login or probe browser cookies during installation.**
 
 </details>
 
@@ -102,6 +102,13 @@ vidprism frames BV1SvUTzGEzD --at 01:42 --at 02:36
 vidprism clean --dry-run
 vidprism clean --older-than 7
 vidprism clean
+
+# 5. Optional Bilibili authentication (anonymous works for most features; login unlocks AI/CC subtitles, full hot comments & higher res)
+vidprism auth status                       # Check current auth source & account status
+vidprism auth login                        # Bilibili Web QR login (use --no-wait + --poll in agent chats)
+vidprism auth import ./cookies.txt         # Or import a Netscape cookies.txt
+vidprism auth sync-bili                    # Share vidprism login with bilibili-cli
+vidprism auth logout                       # Clear vidprism credentials (--all also clears bilibili-cli)
 ```
 
 ---
@@ -109,8 +116,8 @@ vidprism clean
 ## Key Design Boundaries
 
 - **`ffmpeg` resolution priority**: `FFMPEG_PATH` → system `PATH` → `imageio-ffmpeg` (`vidprism[ffmpeg]`). When absent, `info` continues to work and media commands exit with code `3` and structured cross-platform install hints (never raw tracebacks).
-- **Safe opt-in cookies**: `--cookies <cookies.txt>` → `VIDPRISM_COOKIES` → explicit `--cookies-from-browser <browser>` → anonymous mode. Never sniffs browser cookie databases by default.
-- **Soft collaboration with [`bilibili-cli`](https://github.com/jackwener/bilibili-cli)**: `vidprism` deliberately excludes QR login, site search, feeds/dynamics, and write actions. Use `bili` alongside `vidprism` if you also want platform browsing.
+- **Safe opt-in authentication chain**: `--cookies` → `VIDPRISM_COOKIES` → explicit `--cookies-from-browser` → managed `vidprism` login (`vidprism auth login`/`import`) → existing `bilibili-cli` credentials (`~/.bilibili-cli/credential.json`) → anonymous mode (pass `--anonymous` anytime to force anonymous). Never sniffs browser cookie databases by default.
+- **Bidirectional credential interop with [`bilibili-cli`](https://github.com/jackwener/bilibili-cli)**: `vidprism` stays focused on multimodal video consumption (no site search, feeds, or write actions). If `bili login` was already used, `vidprism` reuses it automatically; conversely, `vidprism auth login` auto-syncs to `bilibili-cli` when installed without credentials (never touches `~/.bilibili-cli` if not installed; run `vidprism auth sync-bili` anytime later).
 
 ---
 

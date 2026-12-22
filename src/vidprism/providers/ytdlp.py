@@ -329,7 +329,7 @@ def extract_remote_info(
             code=ErrorCode.DOWNLOAD_FAILED,
             component="yt-dlp",
             exit_code=ExitCode.RUNTIME_ERROR,
-            fallback="Verify the URL is valid and public, or provide --cookies if login is required.",
+            fallback="Verify the URL is valid and public, or run `vidprism auth login` / pass --cookies if login is required.",
         ) from exc
 
     if not isinstance(info, dict):
@@ -473,7 +473,7 @@ def download_remote_media(
                 code=ErrorCode.DOWNLOAD_FAILED,
                 component="yt-dlp",
                 exit_code=ExitCode.RUNTIME_ERROR,
-                fallback="Verify the URL is valid and public, or provide --cookies if login is required.",
+                fallback="Verify the URL is valid and public, or run `vidprism auth login` / pass --cookies if login is required.",
             ) from exc
         if not isinstance(raw_info, dict):
             raise VidprismError(
@@ -523,7 +523,7 @@ def download_remote_media(
             code=ErrorCode.DOWNLOAD_FAILED,
             component="yt-dlp",
             exit_code=ExitCode.RUNTIME_ERROR,
-            fallback="Check network connectivity, ffmpeg availability, or pass --cookies if access is restricted.",
+            fallback="Check network connectivity, ffmpeg availability, or run `vidprism auth login` / pass --cookies if access is restricted.",
         ) from exc
 
     if full_file is None:

@@ -78,11 +78,13 @@ vidprism clean --dry-run
 vidprism clean --older-than 7
 ```
 
-## 4. Guardrails, Degradation & Cookie Etiquette
+## 4. First-Run Setup, Guardrails & Cookie Etiquette
 
-- **Install**: `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"` (bundles `ffmpeg` via `imageio-ffmpeg`) or `uvx --from "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git" vidprism ...`.
+- **If `vidprism` is not on `PATH` yet**:
+  - Run ephemerally with zero install via `uvx`: `uvx --from "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git" vidprism <command> ...`
+  - Or offer to install globally for the user: `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"` (bundles `ffmpeg` via `imageio-ffmpeg`; fallback `pipx`/`pip`).
 - **Degraded output (`status: partial` or `error`)**: Always read `degraded[].code` and `degraded[].fallback`.
-  - `FFMPEG_MISSING` (exit `3`): `info` still works; suggest `uv tool install "vidprism[ffmpeg]"` or system `ffmpeg` install from `install_hint`.
+  - `FFMPEG_MISSING` (exit `3`): `info` still works; suggest `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"` or system `ffmpeg` from `install_hint`.
   - `LONG_VIDEO_GUARDRAIL` (exit `4`): Narrow with `--start`/`--end`, or skim via `frames`/`listen` (only use `--allow-long` when truly needed).
   - `RATE_LIMITED` / `AUTH_REQUIRED` on Bilibili comments or AI subtitles: Report clearly; never silently scrape browser cookies. Only pass `--cookies <cookies.txt>` or `--cookies-from-browser <browser>` when the user provides or explicitly authorizes it.
 

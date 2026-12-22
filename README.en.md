@@ -19,6 +19,35 @@
 
 Requires Python 3.10+.
 
+### Option 1: Let Your AI Agent Install It (Recommended)
+
+Paste this prompt into any terminal-capable AI agent (Antigravity, Codex, Claude Code, DeepSeek Harness, etc.):
+
+```text
+Please follow the installation instructions at https://github.com/Jerry-FaGe/vidprism to install the vidprism CLI and global Agent Skill on this machine, then verify it works.
+```
+
+<details>
+<summary>🤖 Standard Installation Steps for AI Agents</summary>
+
+1. **Inspect local toolchain**: Check availability of `uv`, `pipx`, `pip`, `npx`, and whether `ffmpeg` is already on `PATH`.
+2. **Install the `vidprism` CLI** (keep `[ffmpeg]` to bundle `imageio-ffmpeg` unless system `ffmpeg` is already installed):
+   - Preferred (`uv`): `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"`
+   - Fallback (`pipx`): `pipx install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"`
+   - Fallback (`pip`): `pip install --user "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"`
+3. **Register the global Agent Skill (`SKILL.md`)**:
+   - With `npx`: `npx skills add Jerry-FaGe/vidprism -g -y`
+   - Without `npx`: fetch `https://raw.githubusercontent.com/Jerry-FaGe/vidprism/main/SKILL.md` and save it to `~/.agents/skills/vidprism/SKILL.md`.
+4. **Verify & report**:
+   - Run `vidprism --version` (if `uv tool` bin dir is not yet on `PATH`, suggest `uv tool update-shell` or restarting the shell).
+   - Report the installed version, `ffmpeg` source, and skill path to the user. **Never probe or extract browser cookies during installation.**
+
+</details>
+
+### Option 2: Manual Installation
+
+#### 1. Install the CLI
+
 ```bash
 # Recommended: install from GitHub with bundled ffmpeg (imageio-ffmpeg, zero manual ffmpeg setup)
 uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
@@ -31,14 +60,20 @@ pipx install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 pip install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 ```
 
-### Install the Agent Skill (`SKILL.md`)
+#### 2. Install the Agent Skill (`SKILL.md`)
 
 ```bash
-# Discoverable across Antigravity, Codex, Claude Code, DeepSeek Harness, etc.
-npx skills add Jerry-FaGe/vidprism
+# Recommended: -g installs globally under ~/.agents/skills/ for cross-project discovery
+npx skills add Jerry-FaGe/vidprism -g
 ```
 
-Or copy `SKILL.md` to `~/.agents/skills/vidprism/SKILL.md`.
+| Flag | Description |
+|---|---|
+| `-g` | Install globally (user-level, shared across projects) |
+| `-y` | Non-interactive mode (ideal for agent execution) |
+| `-a <agent>` | Target a specific agent host |
+
+Even if you only install `SKILL.md` first, agents can run `vidprism` ephemerally via `uvx` or offer to install it on first use. You can also copy `SKILL.md` manually to `~/.agents/skills/vidprism/SKILL.md`.
 
 ---
 

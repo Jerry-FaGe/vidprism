@@ -19,6 +19,35 @@
 
 需要 Python 3.10+。
 
+### 方式一：交给 AI Agent 一键安装（推荐）
+
+直接把下面这句话发给你的 AI Agent（Antigravity、Codex、Claude Code、DeepSeek Harness 等），让它按本页指引自动完成安装与自检：
+
+```text
+请阅读 https://github.com/Jerry-FaGe/vidprism 的安装指引，帮我在本机安装 vidprism CLI 和全局 Agent Skill，并运行自检确认可用。
+```
+
+<details>
+<summary>🤖 给 AI Agent 的标准安装流程（Agent 可直接按此执行）</summary>
+
+1. **检查本机工具链**：探测 `uv`、`pipx`、`pip`、`npx` 以及系统 `PATH` 中是否已有 `ffmpeg`。
+2. **安装 `vidprism` CLI**（按优先级择一执行；若系统 `PATH` 已有 `ffmpeg`，可去掉 `[ffmpeg]`，否则保留以通过 `imageio-ffmpeg` 免配置开箱）：
+   - 优先 `uv`：`uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"`
+   - 备选 `pipx`：`pipx install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"`
+   - 备选 `pip`：`pip install --user "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"`
+3. **注册全局 Agent Skill（`SKILL.md`）**：
+   - 若本机有 `npx`：`npx skills add Jerry-FaGe/vidprism -g -y`
+   - 若无 `npx`（纯 Python 环境）：直接拉取 `https://raw.githubusercontent.com/Jerry-FaGe/vidprism/main/SKILL.md` 保存到 `~/.agents/skills/vidprism/SKILL.md`（Windows 为 `%USERPROFILE%\.agents\skills\vidprism\SKILL.md`）。
+4. **验收并汇报**：
+   - 运行 `vidprism --version` 确认命令已在 `PATH` 中生效（若刚装完 `uv tool` 未生效，提示用户刷新终端或执行 `uv tool update-shell`）。
+   - 向用户汇报已安装版本、`ffmpeg` 来源方式与 Skill 安装路径；**不要在安装阶段主动读取或导出用户的浏览器 Cookie**。
+
+</details>
+
+### 方式二：手动安装
+
+#### 1. 安装 CLI
+
 ```bash
 # 推荐：直接从 GitHub 安装并附带 [ffmpeg] 可选依赖（基于 imageio-ffmpeg，免手动安装 ffmpeg）
 uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
@@ -31,13 +60,20 @@ pipx install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 pip install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 ```
 
-### 安装 Agent Skill（`SKILL.md`）
+#### 2. 安装 Agent Skill（`SKILL.md`）
 
 ```bash
-npx skills add Jerry-FaGe/vidprism
+# 推荐：加 -g 全局注册到 ~/.agents/skills/，跨项目自动发现
+npx skills add Jerry-FaGe/vidprism -g
 ```
 
-或将根目录 `SKILL.md` 复制到 `~/.agents/skills/vidprism/SKILL.md`，即可在 Antigravity、Codex、Claude Code、DeepSeek Harness 中自动发现。
+| 常用参数 | 说明 |
+|---|---|
+| `-g` | 全局安装（用户级，跨所有项目复用） |
+| `-y` | 非交互模式，适合 Agent 自动执行 |
+| `-a <agent>` | 仅安装到指定 Agent 宿主 |
+
+如果只安装了 `SKILL.md` 而尚未安装 CLI，Agent 在首次使用时也会按 `SKILL.md` 引导通过 `uvx` 临时运行或询问你代为安装。也可手动将根目录 `SKILL.md` 复制到 `~/.agents/skills/vidprism/SKILL.md`。
 
 ---
 

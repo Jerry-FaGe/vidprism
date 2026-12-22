@@ -18,6 +18,7 @@ from vidprism.auth import (
     get_bili_cli_dir,
     get_managed_cookies_path,
     import_cookies_from_file,
+    is_bili_cli_present,
     load_netscape_domain_cookies,
     logout_managed_auth,
     poll_bilibili_qr_once,
@@ -328,3 +329,33 @@ def test_info_warns_when_anonymous_bilibili_stream_capped_at_480p(monkeypatch: p
         )
 
     assert any("480p" in w and "vidprism auth login" in w for w in res["warnings"])
+
+
+def test_is_bili_cli_present_ignores_unrelated_bili_binary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+    monkeypatch.setattr("shutil.which", lambda name: "C:/fake/bili.cmd" if name == "bili" else None)
+
+    # Unrelated `bili` binary (e.g. billion-context proxy or JS bundler) -> False
+    monkeypatch.setattr(
+        "vidprism.auth.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=a[0], returncode=0, stdout="bili 0.1.219 — billion-context proxy\n", stderr=""
+        ),
+    )
+    assert is_bili_cli_present(env={}) is False
+
+    # Genuine bilibili-cli -> True
+    monkeypatch.setattr(
+        "vidprism.auth.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=a[0], returncode=0, stdout="Usage: bili [OPTIONS]\n  A CLI for Bilibili\n", stderr=""
+        ),
+    )
+    assert is_bili_cli_present(env={}) is True

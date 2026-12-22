@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -82,14 +83,30 @@ def get_bili_cli_credential_path(env: Mapping[str, str] | None = None) -> Path:
 
 
 def is_bili_cli_present(env: Mapping[str, str] | None = None) -> bool:
-    """Detect whether `bilibili-cli` is installed or has an existing config directory."""
+    """Detect whether `jackwener/bilibili-cli` is installed (guards against unrelated `bili` binaries)."""
     if get_bili_cli_dir(env).is_dir():
         return True
-    # Only check PATH when not overridden to an isolated test path.
+    # Only probe PATH when not overridden to an isolated test path.
     environ = os.environ if env is None else env
     if (environ.get(ENV_BILI_CLI_DIR_VAR) or "").strip():
         return False
-    return shutil.which("bili") is not None
+    bili_exe = shutil.which("bili")
+    if not bili_exe:
+        return False
+    try:
+        proc = subprocess.run(
+            [bili_exe, "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            check=False,
+        )
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+        return "bilibili" in combined
+    except Exception:
+        return False
 
 
 def _chmod_private(path: Path) -> None:

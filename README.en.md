@@ -1,0 +1,94 @@
+# vidprism
+
+> **Prism metaphor**: Refract any video (URL, Bilibili, YouTube, or local file) into four clean, token-budgeted channels — **Metadata & Community Signals / Size-Capped Native Video / Lightweight Audio / Scene-Change Contact Sheets** — so AI agents running in different host environments can pick the exact modality their tools actually support.
+
+[简体中文](./README.md)
+
+---
+
+## Why `vidprism`?
+
+1. **Model multimodality ≠ Host tool capability**: The same multimodal model may run inside a native video host (e.g. Antigravity `read_file` with a 100 MB cap) or an image-only host (e.g. local Codex `view_image`). `vidprism` ships a `SKILL.md` that teaches agents to self-check their host tools before fetching media.
+2. **Size & duration guardrails for native video hosts**: Automatically picks or transcodes playable H.264/AAC `.mp4` under `--max-mb` (default `80 MB`) and protects long videos (> 20 min) with a slicing guardrail (`--start`/`--end`).
+3. **Preserves non-talking-head videos**: Animations, MVs, gameplay demos, and desktop films without soft subtitles lose their essence in subtitle-only pipelines. `vidprism` treats native video, audio, and timestamped visual sheets as first-class siblings.
+4. **Universal core + first-class Bilibili experience**: Powered by `yt-dlp` for arbitrary URLs and offline local files, with built-in read-only Bilibili enrichment (`b23.tv` expansion, multi-P, cover thumbnails, full engagement stats, chapters/`view_points`, danmaku high-energy peaks, hot/pinned comments with follow-up replies via anonymous `spi` + WBI signing, and soft/AI subtitle caching). Zero MCP setup required.
+
+---
+
+## Installation
+
+Requires Python 3.10+.
+
+```bash
+# Recommended: install from GitHub with bundled ffmpeg (imageio-ffmpeg, zero manual ffmpeg setup)
+uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
+
+# Or run ephemerally with uvx
+uvx --from "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git" vidprism info BV1SvUTzGEzD
+
+# Or with pipx / pip (if system ffmpeg is already on PATH, [ffmpeg] is optional)
+pipx install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
+pip install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
+```
+
+### Install the Agent Skill (`SKILL.md`)
+
+```bash
+# Discoverable across Antigravity, Codex, Claude Code, DeepSeek Harness, etc.
+npx skills add Jerry-FaGe/vidprism
+```
+
+Or copy `SKILL.md` to `~/.agents/skills/vidprism/SKILL.md`.
+
+---
+
+## Quick Start
+
+All commands output token-efficient **YAML** by default (`--json` for JSON). Downloaded and generated media are cached under your OS cache directory (`platformdirs`, overrideable via `VIDPRISM_CACHE_DIR` or `--out`) and never pollute your Git workspace.
+
+```bash
+# 0. Inspect first (1-3s, works without ffmpeg or cookies)
+vidprism info BV1SvUTzGEzD
+vidprism info ./local_cut.mp4
+
+# 1. Native video channel (size-capped MP4 <= 80 MB, <= 720p)
+vidprism watch BV1SvUTzGEzD --max-mb 80
+vidprism watch <long_url> --start 05:00 --end 09:30
+
+# 2. Lightweight audio channel (~4.8 MB per 10 min at 64k mono)
+vidprism listen <target> --bitrate 64k --start 00:00 --end 10:00
+
+# 3. Visual contact sheets (any COLS×ROWS grid up to 10x10, +0.85s settle offset) + native-res frame zoom
+vidprism frames BV1SvUTzGEzD --grid 3x3 --max-sheets 4
+vidprism frames BV1SvUTzGEzD --grid 4x3 --start 01:00 --end 03:30
+vidprism frames BV1SvUTzGEzD --at 01:42 --at 02:36
+
+# 4. Cache management
+vidprism clean --dry-run
+vidprism clean --older-than 7
+vidprism clean
+```
+
+---
+
+## Key Design Boundaries
+
+- **`ffmpeg` resolution priority**: `FFMPEG_PATH` → system `PATH` → `imageio-ffmpeg` (`vidprism[ffmpeg]`). When absent, `info` continues to work and media commands exit with code `3` and structured cross-platform install hints (never raw tracebacks).
+- **Safe opt-in cookies**: `--cookies <cookies.txt>` → `VIDPRISM_COOKIES` → explicit `--cookies-from-browser <browser>` → anonymous mode. Never sniffs browser cookie databases by default.
+- **Soft collaboration with [`bilibili-cli`](https://github.com/jackwener/bilibili-cli)**: `vidprism` deliberately excludes QR login, site search, feeds/dynamics, and write actions. Use `bili` alongside `vidprism` if you also want platform browsing.
+
+---
+
+## Development
+
+```bash
+uv sync --all-extras --dev
+uv run pytest -v              # Offline unit & synthetic media tests
+uv run pytest -v -m smoke     # Real-network E2E tests
+uv run ruff check src tests
+uv run mypy src
+```
+
+## License
+
+[MIT](./LICENSE)

@@ -54,6 +54,11 @@ dev = [
     "types-PyYAML>=6.0.12",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Jerry-FaGe/vidprism"
+Repository = "https://github.com/Jerry-FaGe/vidprism"
+Issues = "https://github.com/Jerry-FaGe/vidprism/issues"
+
 [project.scripts]
 vidprism = "vidprism.cli:main"
 

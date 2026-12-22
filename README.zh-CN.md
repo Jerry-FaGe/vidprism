@@ -20,21 +20,21 @@
 需要 Python 3.10+。
 
 ```bash
-# 推荐：附带 [ffmpeg] 可选依赖（基于 imageio-ffmpeg，免手动安装 ffmpeg）
-uv tool install "vidprism[ffmpeg]"
+# 推荐：直接从 GitHub 安装并附带 [ffmpeg] 可选依赖（基于 imageio-ffmpeg，免手动安装 ffmpeg）
+uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 
 # 或通过 uvx 免安装直接运行
-uvx --from "vidprism[ffmpeg]" vidprism info BV1SvUTzGEzD
+uvx --from "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git" vidprism info BV1SvUTzGEzD
 
 # 或使用 pipx / pip（若系统 PATH 已有 ffmpeg，可省略 [ffmpeg]）
-pipx install "vidprism[ffmpeg]"
-pip install "vidprism[ffmpeg]"
+pipx install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
+pip install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 ```
 
 ### 安装 Agent Skill（`SKILL.md`）
 
 ```bash
-npx skills add <owner>/vidprism
+npx skills add Jerry-FaGe/vidprism
 ```
 
 或将根目录 `SKILL.md` 复制到 `~/.agents/skills/vidprism/SKILL.md`，即可在 Antigravity、Codex、Claude Code、DeepSeek Harness 中自动发现。

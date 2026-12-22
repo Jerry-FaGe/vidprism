@@ -20,22 +20,22 @@
 Requires Python 3.10+.
 
 ```bash
-# Recommended: bundles ffmpeg automatically via imageio-ffmpeg (zero manual ffmpeg install)
-uv tool install "vidprism[ffmpeg]"
+# Recommended: install from GitHub with bundled ffmpeg (imageio-ffmpeg, zero manual ffmpeg setup)
+uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 
 # Or run ephemerally with uvx
-uvx --from "vidprism[ffmpeg]" vidprism info BV1SvUTzGEzD
+uvx --from "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git" vidprism info BV1SvUTzGEzD
 
-# Or with pipx / pip (if you already have system ffmpeg on PATH, [ffmpeg] is optional)
-pipx install "vidprism[ffmpeg]"
-pip install "vidprism[ffmpeg]"
+# Or with pipx / pip (if system ffmpeg is already on PATH, [ffmpeg] is optional)
+pipx install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
+pip install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"
 ```
 
 ### Install the Agent Skill (`SKILL.md`)
 
 ```bash
 # Discoverable across Antigravity, Codex, Claude Code, DeepSeek Harness, etc.
-npx skills add <owner>/vidprism
+npx skills add Jerry-FaGe/vidprism
 ```
 
 Or copy `SKILL.md` to `~/.agents/skills/vidprism/SKILL.md`.

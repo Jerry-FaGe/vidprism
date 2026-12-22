@@ -40,8 +40,8 @@ class ErrorCode:
 def ffmpeg_install_hint() -> dict[str, str]:
     """Cross-platform installation hints for ffmpeg."""
     return {
-        "uv_extra": 'uv tool install "vidprism[ffmpeg]"',
-        "pip_extra": 'pip install "vidprism[ffmpeg]"',
+        "uv_extra": 'uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"',
+        "pip_extra": 'pip install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"',
         "windows": "winget install Gyan.FFmpeg",
         "macos": "brew install ffmpeg",
         "linux": "sudo apt install ffmpeg",

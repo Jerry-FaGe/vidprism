@@ -6,7 +6,13 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from ..cache import find_cached_source, get_video_cache_dir, resolve_output_dir, touch_cache_meta
+from ..cache import (
+    clip_cache_tag,
+    find_cached_source,
+    get_video_cache_dir,
+    resolve_output_dir,
+    touch_cache_meta,
+)
 from ..errors import ErrorCode, ExitCode, VidprismError
 from ..media_tools import MediaTools, detect_media_tools, probe_media, run_ffmpeg
 from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
@@ -37,14 +43,6 @@ def _parse_bitrate_kbps(bitrate: str) -> tuple[str, int]:
             exit_code=ExitCode.USAGE,
         )
     return f"{kbps}k", kbps
-
-
-def _clip_tag(clip_range: ClipRange | None) -> str:
-    if clip_range is None:
-        return "full"
-    start_s = int(round(clip_range.start_sec))
-    end_s = int(round(clip_range.end_sec)) if clip_range.end_sec is not None else "end"
-    return f"{start_s}-{end_s}"
 
 
 def run_listen(
@@ -87,7 +85,7 @@ def run_listen(
     warnings: list[str] = list(target.warnings)
     channels = 1 if mono else 2
     ch_tag = "mono" if mono else "stereo"
-    c_tag = _clip_tag(clip_range)
+    c_tag = clip_cache_tag(clip_range)
     if sample_rate is not None:
         effective_sr = sample_rate
     elif audio_format == "wav":
@@ -105,6 +103,11 @@ def run_listen(
     # 1. Cache hit check.
     if not no_cache and out_path.is_file() and out_path.stat().st_size > 0:
         probe = probe_media(out_path, tools=resolved_tools)
+        if probe.size_mb > max_mb:
+            warnings.append(
+                f"Audio track ({probe.size_mb} MB) exceeded --max-mb {max_mb}; "
+                "consider --bitrate 32k or slicing with --start/--end."
+            )
         return build_envelope(
             "listen",
             status="ok",

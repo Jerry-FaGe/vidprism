@@ -84,11 +84,11 @@ class ClipRange:
         start_hms = format_hms_fn(self.start_sec)
         end_hms = format_hms_fn(self.end_sec) if self.end_sec is not None else "end"
         payload: dict[str, Any] = {
-            "start_sec": round(self.start_sec, 2),
+            "start_sec": round(self.start_sec, 3),
             "label": f"{start_hms}-{end_hms}",
         }
         if self.end_sec is not None:
-            payload["end_sec"] = round(self.end_sec, 2)
+            payload["end_sec"] = round(self.end_sec, 3)
         return payload
 
 

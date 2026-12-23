@@ -6,15 +6,37 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from vidprism.cache import (
+    CACHE_SCHEMA_VERSION,
     clean_cache,
+    clip_cache_tag,
     find_cached_source,
     get_video_cache_dir,
     is_intermediate_download_file,
     list_cache_entries,
     touch_cache_meta,
 )
-from vidprism.models import SourceInfo
+from vidprism.models import ClipRange, SourceInfo
+
+
+@pytest.mark.parametrize(
+    ("clip", "expected"),
+    [
+        (None, "full"),
+        (ClipRange(0.0, 10.0), "0s-10s"),
+        (ClipRange(83.5, 85.5), "83p5s-85p5s"),
+        (ClipRange(84.5, 86.5), "84p5s-86p5s"),
+        (ClipRange(83.05, 83.5), "83p05s-83p5s"),
+        (ClipRange(83.005, None), "83p005s-end"),
+        (ClipRange(59.9999, 60.0), "60s-60s"),
+    ],
+)
+def test_clip_cache_tag_millisecond_accurate_and_dot_free(clip: ClipRange | None, expected: str) -> None:
+    tag = clip_cache_tag(clip)
+    assert tag == expected
+    assert "." not in tag
 
 
 def test_find_cached_source_ignores_dash_fragments_and_vonly(isolated_cache_dir: Path) -> None:
@@ -60,9 +82,10 @@ def test_cache_lifecycle_and_clean_filters(isolated_cache_dir: Path) -> None:
     touch_cache_meta(d_old, src_old)
     touch_cache_meta(d_new, src_new)
 
-    # Backdate old entry to 10 days ago
+    # Backdate old entry to 10 days ago and verify schema version is recorded
     meta_path = d_old / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["cache_schema_version"] == CACHE_SCHEMA_VERSION
     meta["last_used_at"] = time.time() - 10 * 86400
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
 

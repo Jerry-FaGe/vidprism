@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -177,14 +178,18 @@ def test_frames_at_adjacent_half_seconds_no_collision_and_exact_cache(
     fwd_paths = [Path(fr["path"]) for fr in fwd["frames"]]
     assert len({p.name for p in fwd_paths}) == 4
     assert [p.name for p in fwd_paths] == [
-        "at_00-00-01_500.jpg",
-        "at_00-00-02_500.jpg",
-        "at_00-00-03_500.jpg",
-        "at_00-00-04_500.jpg",
+        "frame_00-00-01_500.jpg",
+        "frame_00-00-02_500.jpg",
+        "frame_00-00-03_500.jpg",
+        "frame_00-00-04_500.jpg",
     ]
     assert len(list(fwd_dir.glob("*.jpg"))) == 4
 
-    # 2. Reverse batch produces identical bytes for each timestamp.
+    # 2. Reversed lookup in same dir hits cache in reversed order, and isolated reverse matches bytes.
+    warm_rev = run_frames(spec, cookies=CookieConfig(), out_dir=fwd_dir, at_timestamps=list(reversed(timestamps)))
+    assert warm_rev["cached"] is True
+    assert [Path(fr["path"]) for fr in warm_rev["frames"]] == list(reversed(fwd_paths))
+
     rev_dir = tmp_path / "rev"
     rev = run_frames(spec, cookies=CookieConfig(), out_dir=rev_dir, at_timestamps=list(reversed(timestamps)))
     rev_by_ts = {fr["time_sec"]: Path(fr["path"]).read_bytes() for fr in rev["frames"]}
@@ -205,7 +210,7 @@ def test_frames_at_adjacent_half_seconds_no_collision_and_exact_cache(
     # 4. Fractional timestamp >= .50 (e.g. 3.85s) must keep whole second 3, not round up to 4.
     frac_dir = tmp_path / "frac"
     frac = run_frames(spec, cookies=CookieConfig(), out_dir=frac_dir, at_timestamps=[3.85])
-    assert Path(frac["frames"][0]["path"]).name == "at_00-00-03_850.jpg"
+    assert Path(frac["frames"][0]["path"]).name == "frame_00-00-03_850.jpg"
 
 
 def test_frames_remote_range_applied_preserves_original_timestamps(
@@ -254,12 +259,27 @@ def test_frames_density_dense_and_fixed_fps_interval(sample_multiscene_mp4: Path
     assert len(fps_res["sheets"]) == 2
     assert fps_res["warnings"] == []
 
-    # 2. Fixed `--interval 1` with tight capacity (2x2 x 1 = 4) caps evenly across span and emits warning.
+    # 2. Fixed `--interval 1` with tight capacity (2x2 x 1 = 4) caps evenly across span and emits warning,
+    # and warm cache hit preserves the capacity warning cleanly without leaking internal manifest keys.
     cap_res = run_frames(spec, cookies=CookieConfig(), grid="2x2", max_sheets=1, interval_sec=1.0)
     assert cap_res["sampling"]["strategy"] == "fixed_interval"
     assert cap_res["sampling"]["frames_selected"] == 4
     assert cap_res["sampling"]["effective_interval_sec"] > 3.0
     assert any("exceeded grid capacity" in w for w in cap_res["warnings"])
+
+    cap_warm = run_frames(spec, cookies=CookieConfig(), grid="2x2", max_sheets=1, interval_sec=1.0)
+    assert cap_warm["cached"] is True
+    assert "schema_version" not in cap_warm
+    assert cap_warm["warnings"] == cap_res["warnings"]
+
+    # Outdated manifest schema_version triggers clean regeneration rather than stale hit.
+    manifest_file = Path(cap_res["sheets"][0]["path"]).parent / "sheet_2x2_ms1_iv1000_w640_full_manifest.json"
+    stale = json.loads(manifest_file.read_text(encoding="utf-8"))
+    stale["schema_version"] = 0
+    manifest_file.write_text(json.dumps(stale), encoding="utf-8")
+    cap_rebuilt = run_frames(spec, cookies=CookieConfig(), grid="2x2", max_sheets=1, interval_sec=1.0)
+    assert cap_rebuilt["cached"] is False
+    assert cap_rebuilt["warnings"] == cap_res["warnings"]
 
     # 3. `--density dense` keeps separate cache namespace from default `auto`.
     dense_res = run_frames(spec, cookies=CookieConfig(), grid="2x2", max_sheets=2, density="dense")

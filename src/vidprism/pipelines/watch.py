@@ -6,7 +6,13 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from ..cache import find_cached_source, get_video_cache_dir, resolve_output_dir, touch_cache_meta
+from ..cache import (
+    clip_cache_tag,
+    find_cached_source,
+    get_video_cache_dir,
+    resolve_output_dir,
+    touch_cache_meta,
+)
 from ..errors import ErrorCode, ExitCode, VidprismError, make_ffmpeg_missing_error
 from ..media_tools import MediaTools, detect_media_tools, probe_media, run_ffmpeg
 from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
@@ -37,14 +43,6 @@ def _validate_clip(clip_range: ClipRange | None) -> None:
             component="watch",
             exit_code=ExitCode.USAGE,
         )
-
-
-def _clip_tag(clip_range: ClipRange | None) -> str:
-    if clip_range is None:
-        return "full"
-    start_s = int(round(clip_range.start_sec))
-    end_s = int(round(clip_range.end_sec)) if clip_range.end_sec is not None else "end"
-    return f"{start_s}-{end_s}"
 
 
 def _build_artifact_dict(
@@ -209,7 +207,7 @@ def run_watch(
     touch_cache_meta(cache_dir, target.source)
 
     warnings: list[str] = list(target.warnings)
-    c_tag = _clip_tag(clip_range)
+    c_tag = clip_cache_tag(clip_range)
     mb_tag = f"{max_mb:g}".replace(".", "p")
     out_path = output_dir / f"watch_h{max_height}_mb{mb_tag}_{c_tag}.mp4"
 
@@ -234,6 +232,11 @@ def run_watch(
                     cached=True,
                     tools=resolved_tools,
                 )
+                if artifact["size_mb"] > max_mb:
+                    warnings.append(
+                        f"Final output ({artifact['size_mb']} MB) slightly exceeded --max-mb {max_mb}; "
+                        "consider narrowing with --start/--end or lowering --max-height."
+                    )
                 return build_envelope(
                     "watch",
                     status="ok",

@@ -13,12 +13,32 @@ from typing import Any
 
 from platformdirs import user_cache_path
 
-from .models import SourceInfo
+from .models import ClipRange, SourceInfo
 
 ENV_CACHE_DIR_VAR = "VIDPRISM_CACHE_DIR"
 META_FILENAME = "meta.json"
+CACHE_SCHEMA_VERSION = 1
 _INTERMEDIATE_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp")
 _YTDLP_FORMAT_FRAGMENT_RE = re.compile(r"\.f\d+(?:-[A-Za-z0-9]+)?\.[^.]+$", re.IGNORECASE)
+
+
+def _format_sec_tag(seconds: float) -> str:
+    """Format seconds as a collision-free, dot-free token (e.g. `84s`, `83p5s`, `83p05s`)."""
+    total_ms = max(0, round(seconds * 1000))
+    whole_s, ms = divmod(total_ms, 1000)
+    if ms == 0:
+        return f"{whole_s}s"
+    frac = f"{ms:03d}".rstrip("0")
+    return f"{whole_s}p{frac}s"
+
+
+def clip_cache_tag(clip_range: ClipRange | None) -> str:
+    """Build a canonical millisecond-accurate range tag shared across all pipelines."""
+    if clip_range is None:
+        return "full"
+    start_tag = _format_sec_tag(clip_range.start_sec)
+    end_tag = _format_sec_tag(clip_range.end_sec) if clip_range.end_sec is not None else "end"
+    return f"{start_tag}-{end_tag}"
 
 
 def is_intermediate_download_file(name: str) -> bool:
@@ -75,6 +95,7 @@ def touch_cache_meta(video_dir: Path, source: SourceInfo) -> None:
     video_dir.mkdir(parents=True, exist_ok=True)
     meta_path = video_dir / META_FILENAME
     payload: dict[str, Any] = {
+        "cache_schema_version": CACHE_SCHEMA_VERSION,
         "canonical_id": source.canonical_id,
         "last_used_at": time.time(),
         "source": source.to_dict(),

@@ -12,7 +12,14 @@ from typing import Any, Literal
 
 from PIL import Image, ImageDraw, ImageFont
 
-from ..cache import find_cached_source, get_video_cache_dir, resolve_output_dir, touch_cache_meta
+from ..cache import (
+    CACHE_SCHEMA_VERSION,
+    clip_cache_tag,
+    find_cached_source,
+    get_video_cache_dir,
+    resolve_output_dir,
+    touch_cache_meta,
+)
 from ..errors import ErrorCode, ExitCode, VidprismError
 from ..media_tools import MediaTools, detect_media_tools, probe_media, run_ffmpeg
 from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
@@ -71,14 +78,6 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         return ImageFont.load_default(size=size)
     except TypeError:
         return ImageFont.load_default()
-
-
-def _clip_tag(clip_range: ClipRange | None) -> str:
-    if clip_range is None:
-        return "full"
-    start_s = int(round(clip_range.start_sec))
-    end_s = int(round(clip_range.end_sec)) if clip_range.end_sec is not None else "end"
-    return f"{start_s}-{end_s}"
 
 
 def compute_desired_frame_count(
@@ -454,7 +453,7 @@ def _acquire_video_for_frames(
             return cached_raw, False
 
     source_dir = cache_dir / "source"
-    c_tag = _clip_tag(clip_range)
+    c_tag = clip_cache_tag(clip_range)
     # Keep video-only cache strictly separated (`vonly_`) so `watch` never mistakes it for muxed video+audio.
     dl_prefix = f"fclip_{c_tag}" if clip_range is not None else "vonly_h720"
     fmt_sel = (
@@ -575,10 +574,8 @@ def run_frames(
     if at_timestamps:
         ext = img_format
         # Fast cache check if all requested frames already exist.
-        # Use millisecond-quantized `at_HH-MM-SS_mmm` filenames to prevent half-second rounding
-        # collisions and isolate cleanly from legacy `frame_*` cache entries.
         expected_paths = [
-            output_dir / f"at_{format_filename_ts_ms(ts)}.{ext}"
+            output_dir / f"frame_{format_filename_ts_ms(ts)}.{ext}"
             for ts in at_timestamps
         ]
         if not no_cache and all(p.is_file() and p.stat().st_size > 0 for p in expected_paths):
@@ -665,7 +662,7 @@ def run_frames(
 
     # Mode A: Contact sheet generation.
     eff_tile_width = tile_width if tile_width is not None else default_tile_width(cols)
-    c_tag = _clip_tag(clip_range)
+    c_tag = clip_cache_tag(clip_range)
     if fixed_interval is not None:
         iv_ms = max(1, int(round(fixed_interval * 1000)))
         sheet_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}_iv{iv_ms}_w{eff_tile_width}_{c_tag}"
@@ -680,14 +677,22 @@ def run_frames(
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             sheets = manifest.get("sheets") or []
-            if sheets and all(Path(s["path"]).is_file() for s in sheets):
-                manifest["cached"] = True
+            if (
+                manifest.get("schema_version") == CACHE_SCHEMA_VERSION
+                and sheets
+                and all(Path(s["path"]).is_file() for s in sheets)
+            ):
+                cached_warnings = [str(w) for w in (manifest.get("warnings") or [])]
+                payload_out = {
+                    k: v for k, v in manifest.items() if k not in {"schema_version", "warnings"}
+                }
+                payload_out["cached"] = True
                 return build_envelope(
                     "frames",
                     status="ok",
                     source=target.source,
-                    payload=manifest,
-                    warnings=warnings,
+                    payload=payload_out,
+                    warnings=warnings + cached_warnings,
                 )
         except Exception:
             pass
@@ -723,6 +728,7 @@ def run_frames(
     max_total_frames = cells_per_sheet * max_sheets
 
     scene_ts: list[float] = []
+    sampling_warnings: list[str] = []
     effective_interval: float | None = None
     strategy: Literal["scene_hybrid", "uniform_fallback", "fixed_interval"]
     if fixed_interval is not None:
@@ -735,7 +741,7 @@ def run_frames(
         )
         strategy = "fixed_interval"
         if was_capped:
-            warnings.append(
+            sampling_warnings.append(
                 f"Requested fixed sampling (~{requested_count} frames at {fixed_interval:.2f}s interval) "
                 f"exceeded grid capacity ({max_total_frames} frames for {cols}x{rows} x {max_sheets} sheets); "
                 f"capped to {len(selected_frames)} evenly spaced frames ({effective_interval:.2f}s effective interval). "
@@ -838,7 +844,12 @@ def run_frames(
         "cached": False,
     }
     try:
-        manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        manifest_data = {
+            "schema_version": CACHE_SCHEMA_VERSION,
+            **payload,
+            "warnings": sampling_warnings,
+        }
+        manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -847,5 +858,5 @@ def run_frames(
         status="ok",
         source=target.source,
         payload=payload,
-        warnings=warnings,
+        warnings=warnings + sampling_warnings,
     )

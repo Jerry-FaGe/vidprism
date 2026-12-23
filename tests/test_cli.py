@@ -144,3 +144,39 @@ def test_cli_structured_error_outputs_never_print_traceback(
     assert ff_err["status"] == "error"
     assert ff_err["degraded"][0]["code"] == ErrorCode.FFMPEG_MISSING
     assert "uv_extra" in ff_err["degraded"][0]["install_hint"]
+
+
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [("frames", ("--fps", "2", "--grid", "2x2")), ("listen", ("--format", "wav")), ("watch", ())],
+)
+def test_cli_subsecond_clip_ranges_cached_separately(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+    command: str,
+    options: tuple[str, ...],
+) -> None:
+    """Adjacent half-second --start/--end ranges must never collide across frames, listen, or watch."""
+    runner = CliRunner()
+    out = tmp_path / command
+
+    def run_clip(start: str, end: str) -> tuple[Path, bool, float]:
+        res = runner.invoke(
+            cli,
+            [command, str(sample_multiscene_mp4), *options, "--start", start, "--end", end, "--out", str(out), "--json"],
+        )
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.output)
+        assert data["status"] == "ok"
+        if command == "frames":
+            return Path(data["sheets"][0]["path"]), data["cached"], data["sheets"][0]["frames"][0]["time_sec"]
+        artifact = data["artifact"]
+        return Path(artifact["path"]), artifact["cached"], artifact["clip_range"]["start_sec"]
+
+    first = run_clip("1.50", "3.50")
+    second = run_clip("2.50", "4.50")
+    assert first[0] != second[0]
+    assert first[1:] == (False, 1.5)
+    assert second[1:] == (False, 2.5)
+    assert run_clip("1.50", "3.50") == (first[0], True, 1.5)
+    assert run_clip("2.50", "4.50") == (second[0], True, 2.5)

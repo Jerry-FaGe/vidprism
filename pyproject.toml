@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vidprism"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multimodal video prism CLI + Agent Skill: refract videos into metadata, size-capped video, lightweight audio, or scene-change contact sheets."
 readme = "README.md"
 license = "MIT"

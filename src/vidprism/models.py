@@ -69,10 +69,15 @@ class CookieConfig:
 
 @dataclass(slots=True)
 class ClipRange:
-    """Normalized time range in seconds."""
+    """Normalized time range in seconds (millisecond-quantized for deterministic caching)."""
 
     start_sec: float
     end_sec: float | None = None
+
+    def __post_init__(self) -> None:
+        self.start_sec = round(float(self.start_sec), 3)
+        if self.end_sec is not None:
+            self.end_sec = round(float(self.end_sec), 3)
 
     def duration(self, total_duration: float | None = None) -> float | None:
         end = self.end_sec if self.end_sec is not None else total_duration

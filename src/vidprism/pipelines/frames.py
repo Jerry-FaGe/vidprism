@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import tempfile
@@ -13,11 +12,15 @@ from typing import Any, Literal
 from PIL import Image, ImageDraw, ImageFont
 
 from ..cache import (
-    CACHE_SCHEMA_VERSION,
+    allocate_artifact_path,
+    allocate_artifact_prefix,
+    build_artifact_cache_key,
     clip_cache_tag,
     find_cached_source,
     get_video_cache_dir,
+    lookup_artifact_cache,
     resolve_output_dir,
+    store_artifact_cache,
     touch_cache_meta,
 )
 from ..errors import ErrorCode, ExitCode, VidprismError
@@ -115,18 +118,20 @@ def select_fixed_interval_timestamps(
     Returns `(frames, effective_interval_sec, was_capped, requested_count)`.
     """
     span = max(0.0, span_end - span_start)
-    if span <= 0.1 or max_frames <= 1:
-        mid = round(span_start + span * 0.5, 3)
-        return (
-            [SelectedFrame(time_sec=round(mid + display_offset, 3), source="interval", seek_sec=mid)],
-            interval_sec,
-            False,
-            1,
-        )
-
     safe_end = max(span_start, span_end - 0.1)
     usable_span = max(0.0, safe_end - span_start)
     requested_count = max(1, int(math.floor(usable_span / interval_sec + 1e-9)) + 1)
+
+    if span <= 0.1 or max_frames <= 1:
+        mid = round(span_start + span * 0.5, 3)
+        was_capped = max_frames <= 1 and requested_count > 1
+        eff_interval = usable_span if (was_capped and usable_span > 0) else interval_sec
+        return (
+            [SelectedFrame(time_sec=round(mid + display_offset, 3), source="interval", seek_sec=mid)],
+            eff_interval,
+            was_capped,
+            requested_count,
+        )
 
     if requested_count <= max_frames:
         frames = [
@@ -547,6 +552,12 @@ def run_frames(
             component="frames",
             exit_code=ExitCode.USAGE,
         )
+    scene_threshold = round(scene_threshold, 3)
+    scene_settle = round(scene_settle, 3)
+    interval_us: int | None = None
+    if fixed_interval is not None:
+        interval_us = max(1, round(fixed_interval * 1_000_000))
+        fixed_interval = interval_us / 1_000_000.0
     if tile_width is not None and not (120 <= tile_width <= 1920):
         raise VidprismError(
             f"--tile-width must be between 120 and 1920, got {tile_width}.",
@@ -570,35 +581,43 @@ def run_frames(
 
     warnings: list[str] = list(target.warnings)
 
-    # Mode B: High-res single-frame extraction (`--at`).
+    # Mode B: High-res single-frame extraction (`--at`) with per-timestamp contract caching.
     if at_timestamps:
         ext = img_format
-        # Fast cache check if all requested frames already exist.
-        expected_paths = [
-            output_dir / f"frame_{format_filename_ts_ms(ts)}.{ext}"
-            for ts in at_timestamps
-        ]
-        if not no_cache and all(p.is_file() and p.stat().st_size > 0 for p in expected_paths):
-            cached_frames: list[dict[str, Any]] = []
-            for ts, p in zip(at_timestamps, expected_paths, strict=True):
-                with Image.open(p) as im:
-                    w, h = im.size
-                cached_frames.append(
-                    {
-                        "time_sec": round(ts, 3),
-                        "time_hms": format_hms(ts),
-                        "path": str(p),
-                        "width": w,
-                        "height": h,
-                        "size_mb": round(p.stat().st_size / (1024 * 1024), 3),
-                    }
+        norm_requests = [(max(0, round(ts * 1000)), max(0, round(ts * 1000)) / 1000.0) for ts in at_timestamps]
+        cached_entries: list[dict[str, Any] | None] = []
+        for ts_ms, _ in norm_requests:
+            item_params: dict[str, Any] = {"at_ms": ts_ms, "img_format": ext}
+            entry = (
+                None
+                if no_cache
+                else lookup_artifact_cache(
+                    output_dir,
+                    canonical_id=target.source.canonical_id,
+                    command="frames_at",
+                    params=item_params,
                 )
+            )
+            cached_entries.append(entry)
+
+        if not no_cache and all(e is not None for e in cached_entries):
+            cached_frames: list[dict[str, Any]] = []
+            cached_warnings: list[str] = []
+            for entry in cached_entries:
+                assert entry is not None
+                f_path = output_dir / entry["files"][0]
+                frame_meta = dict(entry["payload"]["frame"])
+                frame_meta["path"] = str(f_path)
+                cached_frames.append(frame_meta)
+                for w in entry.get("warnings") or []:
+                    if w not in cached_warnings:
+                        cached_warnings.append(str(w))
             return build_envelope(
                 "frames",
                 status="ok",
                 source=target.source,
                 payload={"mode": "single_frame", "frames": cached_frames, "cached": True},
-                warnings=warnings,
+                warnings=warnings + cached_warnings,
             )
 
         resolved_tools.require_ffmpeg("frames", "High-resolution single-frame extraction (--at)")
@@ -615,14 +634,47 @@ def run_frames(
         max_dur = src_probe.duration_sec
 
         extracted_frames: list[dict[str, Any]] = []
-        for ts, out_path in zip(at_timestamps, expected_paths, strict=True):
-            eff_ts = ts
+        batch_warnings: list[str] = []
+        session_done: dict[int, tuple[dict[str, Any], list[str]]] = {}
+
+        for (ts_ms, norm_ts), entry in zip(norm_requests, cached_entries, strict=True):
+            if entry is not None:
+                f_path = output_dir / entry["files"][0]
+                frame_meta = dict(entry["payload"]["frame"])
+                frame_meta["path"] = str(f_path)
+                extracted_frames.append(frame_meta)
+                for w in entry.get("warnings") or []:
+                    if w not in batch_warnings:
+                        batch_warnings.append(str(w))
+                continue
+
+            if ts_ms in session_done:
+                done_meta, done_warns = session_done[ts_ms]
+                extracted_frames.append(dict(done_meta))
+                for w in done_warns:
+                    if w not in batch_warnings:
+                        batch_warnings.append(w)
+                continue
+
+            item_params = {"at_ms": ts_ms, "img_format": ext}
+            item_key = build_artifact_cache_key(target.source.canonical_id, "frames_at", item_params)
+            preferred_name = f"frame_{format_filename_ts_ms(norm_ts)}.{ext}"
+            out_path = allocate_artifact_path(
+                output_dir,
+                preferred_name,
+                canonical_id=target.source.canonical_id,
+                cache_key=item_key,
+            )
+
+            eff_ts = norm_ts
+            frame_warnings: list[str] = []
             if max_dur is not None and eff_ts >= max_dur:
                 eff_ts = max(0.0, max_dur - 0.15)
-                warnings.append(
-                    f"Requested timestamp {format_hms(ts)} exceeded duration ({format_hms(max_dur)}); "
+                frame_warnings.append(
+                    f"Requested timestamp {format_hms(norm_ts)} exceeded duration ({format_hms(max_dur)}); "
                     f"clamped to {format_hms(eff_ts)}."
                 )
+
             ok = _extract_single_frame_file(
                 src_path,
                 eff_ts,
@@ -641,61 +693,95 @@ def run_frames(
                 )
             with Image.open(out_path) as im:
                 w, h = im.size
-            extracted_frames.append(
-                {
-                    "time_sec": round(eff_ts, 3),
-                    "time_hms": format_hms(eff_ts),
-                    "path": str(out_path),
-                    "width": w,
-                    "height": h,
-                    "size_mb": round(out_path.stat().st_size / (1024 * 1024), 3),
-                }
+            frame_item: dict[str, Any] = {
+                "time_sec": round(eff_ts, 3),
+                "time_hms": format_hms(eff_ts),
+                "path": str(out_path),
+                "width": w,
+                "height": h,
+                "size_mb": round(out_path.stat().st_size / (1024 * 1024), 3),
+            }
+            store_artifact_cache(
+                output_dir,
+                canonical_id=target.source.canonical_id,
+                command="frames_at",
+                params=item_params,
+                files=[out_path],
+                payload={"frame": frame_item},
+                warnings=frame_warnings,
             )
+            session_done[ts_ms] = (frame_item, frame_warnings)
+            extracted_frames.append(frame_item)
+            for fw in frame_warnings:
+                if fw not in batch_warnings:
+                    batch_warnings.append(fw)
 
         return build_envelope(
             "frames",
             status="ok",
             source=target.source,
             payload={"mode": "single_frame", "frames": extracted_frames, "cached": False},
-            warnings=warnings,
+            warnings=warnings + batch_warnings,
         )
 
-    # Mode A: Contact sheet generation.
+    # Mode A: Contact sheet generation (unified contract cache in `.vidprism_cache.json`).
     eff_tile_width = tile_width if tile_width is not None else default_tile_width(cols)
     c_tag = clip_cache_tag(clip_range)
-    if fixed_interval is not None:
-        iv_ms = max(1, int(round(fixed_interval * 1000)))
-        sheet_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}_iv{iv_ms}_w{eff_tile_width}_{c_tag}"
+    sheet_params: dict[str, Any] = {
+        "grid": f"{cols}x{rows}",
+        "max_sheets": max_sheets,
+        "tile_width": eff_tile_width,
+        "img_format": img_format,
+        "clip": c_tag,
+    }
+    if interval_us is not None:
+        sheet_params["mode"] = "fixed"
+        sheet_params["interval_us"] = interval_us
+        iv_tag = f"{interval_us // 1000}ms" if interval_us % 1000 == 0 else f"{interval_us}us"
+        preferred_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}_iv{iv_tag}_w{eff_tile_width}_{c_tag}"
     else:
-        thresh_tag = f"{int(round(scene_threshold * 100)):02d}"
-        settle_tag = f"{int(round(scene_settle * 100)):03d}"
+        sheet_params["mode"] = "scene"
+        sheet_params["density"] = density
+        sheet_params["scene_threshold"] = scene_threshold
+        sheet_params["scene_settle"] = scene_settle
+        thresh_tag = f"{int(round(scene_threshold * 1000)):03d}"
+        settle_tag = f"{int(round(scene_settle * 1000)):04d}"
         density_tag = f"_d{density}" if density != "auto" else ""
-        sheet_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}{density_tag}_t{thresh_tag}_s{settle_tag}_w{eff_tile_width}_{c_tag}"
-    manifest_path = output_dir / f"{sheet_prefix}_manifest.json"
+        preferred_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}{density_tag}_t{thresh_tag}_s{settle_tag}_w{eff_tile_width}_{c_tag}"
 
-    if not no_cache and manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            sheets = manifest.get("sheets") or []
-            if (
-                manifest.get("schema_version") == CACHE_SCHEMA_VERSION
-                and sheets
-                and all(Path(s["path"]).is_file() for s in sheets)
-            ):
-                cached_warnings = [str(w) for w in (manifest.get("warnings") or [])]
-                payload_out = {
-                    k: v for k, v in manifest.items() if k not in {"schema_version", "warnings"}
-                }
-                payload_out["cached"] = True
-                return build_envelope(
-                    "frames",
-                    status="ok",
-                    source=target.source,
-                    payload=payload_out,
-                    warnings=warnings + cached_warnings,
-                )
-        except Exception:
-            pass
+    sheet_cache_key = build_artifact_cache_key(target.source.canonical_id, "frames_sheet", sheet_params)
+    cached_sheet_entry = (
+        None
+        if no_cache
+        else lookup_artifact_cache(
+            output_dir,
+            canonical_id=target.source.canonical_id,
+            command="frames_sheet",
+            params=sheet_params,
+        )
+    )
+    if cached_sheet_entry is not None:
+        payload_out = dict(cached_sheet_entry["payload"])
+        sheets_cached = payload_out.get("sheets") or []
+        for sheet_item, fname in zip(sheets_cached, cached_sheet_entry["files"], strict=True):
+            sheet_item["path"] = str(output_dir / fname)
+        payload_out["cached"] = True
+        cached_warnings = [str(w) for w in (cached_sheet_entry.get("warnings") or [])]
+        return build_envelope(
+            "frames",
+            status="ok",
+            source=target.source,
+            payload=payload_out,
+            warnings=warnings + cached_warnings,
+        )
+
+    sheet_prefix = allocate_artifact_prefix(
+        output_dir,
+        preferred_prefix,
+        canonical_id=target.source.canonical_id,
+        cache_key=sheet_cache_key,
+        ext=img_format,
+    )
 
     resolved_tools.require_ffmpeg("frames", "Scene-change detection and contact sheet rendering")
     src_path, range_already_applied = _acquire_video_for_frames(
@@ -843,15 +929,15 @@ def run_frames(
         "sheets": sheets_out,
         "cached": False,
     }
-    try:
-        manifest_data = {
-            "schema_version": CACHE_SCHEMA_VERSION,
-            **payload,
-            "warnings": sampling_warnings,
-        }
-        manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    store_artifact_cache(
+        output_dir,
+        canonical_id=target.source.canonical_id,
+        command="frames_sheet",
+        params=sheet_params,
+        files=[Path(s["path"]) for s in sheets_out],
+        payload=payload,
+        warnings=sampling_warnings,
+    )
 
     return build_envelope(
         "frames",

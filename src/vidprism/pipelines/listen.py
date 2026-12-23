@@ -7,10 +7,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..cache import (
+    allocate_artifact_path,
+    build_artifact_cache_key,
     clip_cache_tag,
     find_cached_source,
     get_video_cache_dir,
+    lookup_artifact_cache,
     resolve_output_dir,
+    store_artifact_cache,
     touch_cache_meta,
 )
 from ..errors import ErrorCode, ExitCode, VidprismError
@@ -43,6 +47,21 @@ def _parse_bitrate_kbps(bitrate: str) -> tuple[str, int]:
             exit_code=ExitCode.USAGE,
         )
     return f"{kbps}k", kbps
+
+
+def _audio_size_warning(size_mb: float, max_mb: float, audio_format: AudioFormat) -> str | None:
+    if size_mb <= max_mb:
+        return None
+    if audio_format == "wav":
+        return (
+            f"Audio track ({size_mb} MB) exceeded --max-mb {max_mb}; "
+            "consider shortening the clip with --start/--end, lowering --sample-rate, "
+            "or using a compressed format (--format m4a)."
+        )
+    return (
+        f"Audio track ({size_mb} MB) exceeded --max-mb {max_mb}; "
+        "consider --bitrate 32k or slicing with --start/--end."
+    )
 
 
 def run_listen(
@@ -94,27 +113,39 @@ def run_listen(
         effective_sr = 24000 if (mono and kbps <= 64) else 44100
 
     reported_bitrate: str | None = None if audio_format == "wav" else norm_bitrate
-    if audio_format == "wav":
-        out_path = output_dir / f"listen_pcm16_sr{effective_sr}_{ch_tag}_{c_tag}.wav"
-    else:
-        sr_tag = f"_sr{effective_sr}" if sample_rate is not None else ""
-        out_path = output_dir / f"listen_{norm_bitrate}{sr_tag}_{ch_tag}_{c_tag}.{audio_format}"
+    cache_params: dict[str, Any] = {
+        "format": audio_format,
+        "bitrate": reported_bitrate,
+        "sample_rate": effective_sr,
+        "channels": channels,
+        "clip": c_tag,
+    }
+    cache_key = build_artifact_cache_key(target.source.canonical_id, "listen", cache_params)
 
-    # 1. Cache hit check.
-    if not no_cache and out_path.is_file() and out_path.stat().st_size > 0:
-        probe = probe_media(out_path, tools=resolved_tools)
-        if probe.size_mb > max_mb:
-            warnings.append(
-                f"Audio track ({probe.size_mb} MB) exceeded --max-mb {max_mb}; "
-                "consider --bitrate 32k or slicing with --start/--end."
-            )
+    # 1. Cache hit check (contract-verified; soft --max-mb warning evaluated dynamically).
+    cached_entry = (
+        None
+        if no_cache
+        else lookup_artifact_cache(
+            output_dir,
+            canonical_id=target.source.canonical_id,
+            command="listen",
+            params=cache_params,
+        )
+    )
+    if cached_entry is not None:
+        cached_path = output_dir / cached_entry["files"][0]
+        probe = probe_media(cached_path, tools=resolved_tools)
+        size_warn = _audio_size_warning(probe.size_mb, max_mb, audio_format)
+        if size_warn:
+            warnings.append(size_warn)
         return build_envelope(
             "listen",
             status="ok",
             source=target.source,
             payload={
                 "artifact": {
-                    "path": str(out_path),
+                    "path": str(cached_path),
                     "format": audio_format,
                     "size_mb": probe.size_mb,
                     "duration_sec": probe.duration_sec,
@@ -128,6 +159,18 @@ def run_listen(
             },
             warnings=warnings,
         )
+
+    if audio_format == "wav":
+        preferred_name = f"listen_pcm16_sr{effective_sr}_{ch_tag}_{c_tag}.wav"
+    else:
+        sr_tag = f"_sr{effective_sr}" if sample_rate is not None else ""
+        preferred_name = f"listen_{norm_bitrate}{sr_tag}_{ch_tag}_{c_tag}.{audio_format}"
+    out_path = allocate_artifact_path(
+        output_dir,
+        preferred_name,
+        canonical_id=target.source.canonical_id,
+        cache_key=cache_key,
+    )
 
     # Audio encoding requires ffmpeg.
     resolved_tools.require_ffmpeg("listen", "Audio extraction and encoding")
@@ -188,29 +231,34 @@ def run_listen(
     tmp_path.replace(out_path)
 
     probe = probe_media(out_path, tools=resolved_tools)
-    if probe.size_mb > max_mb:
-        warnings.append(
-            f"Audio track ({probe.size_mb} MB) exceeded --max-mb {max_mb}; "
-            "consider --bitrate 32k or slicing with --start/--end."
-        )
+    artifact = {
+        "path": str(out_path),
+        "format": audio_format,
+        "size_mb": probe.size_mb,
+        "duration_sec": probe.duration_sec,
+        "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
+        "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
+        "bitrate": reported_bitrate,
+        "sample_rate": effective_sr,
+        "channels": channels,
+        "cached": False,
+    }
+    store_artifact_cache(
+        output_dir,
+        canonical_id=target.source.canonical_id,
+        command="listen",
+        params=cache_params,
+        files=[out_path],
+        payload={"artifact": artifact},
+    )
+    size_warn = _audio_size_warning(probe.size_mb, max_mb, audio_format)
+    if size_warn:
+        warnings.append(size_warn)
 
     return build_envelope(
         "listen",
         status="ok",
         source=target.source,
-        payload={
-            "artifact": {
-                "path": str(out_path),
-                "format": audio_format,
-                "size_mb": probe.size_mb,
-                "duration_sec": probe.duration_sec,
-                "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
-                "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
-                "bitrate": reported_bitrate,
-                "sample_rate": effective_sr,
-                "channels": channels,
-                "cached": False,
-            }
-        },
+        payload={"artifact": artifact},
         warnings=warnings,
     )

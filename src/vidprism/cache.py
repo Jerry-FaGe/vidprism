@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +20,7 @@ from .models import ClipRange, SourceInfo
 
 ENV_CACHE_DIR_VAR = "VIDPRISM_CACHE_DIR"
 META_FILENAME = "meta.json"
+ARTIFACT_INDEX_FILENAME = ".vidprism_cache.json"
 CACHE_SCHEMA_VERSION = 1
 _INTERMEDIATE_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp")
 _YTDLP_FORMAT_FRAGMENT_RE = re.compile(r"\.f\d+(?:-[A-Za-z0-9]+)?\.[^.]+$", re.IGNORECASE)
@@ -228,3 +232,236 @@ def find_cached_source(video_dir: Path, kind: str = "video") -> Path | None:
         and p.stat().st_size > 0
     ]
     return candidates[0] if candidates else None
+
+
+def _short_source_tag(canonical_id: str) -> str:
+    return hashlib.sha256(canonical_id.encode("utf-8")).hexdigest()[:8]
+
+
+def build_artifact_cache_key(
+    canonical_id: str,
+    command: str,
+    params: dict[str, Any],
+    *,
+    schema_version: int | None = None,
+) -> str:
+    """Build a deterministic cache contract key binding schema version, source, command, and params."""
+    ver = CACHE_SCHEMA_VERSION if schema_version is None else schema_version
+    raw = json.dumps(
+        {
+            "schema_version": ver,
+            "canonical_id": canonical_id,
+            "command": command,
+            "params": params,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _load_artifact_index(output_dir: Path) -> dict[str, Any]:
+    index_path = output_dir / ARTIFACT_INDEX_FILENAME
+    if not index_path.is_file():
+        return {"index_version": 1, "entries": {}, "file_owners": {}}
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"index_version": 1, "entries": {}, "file_owners": {}}
+        entries = data.get("entries")
+        owners = data.get("file_owners")
+        return {
+            "index_version": 1,
+            "entries": entries if isinstance(entries, dict) else {},
+            "file_owners": owners if isinstance(owners, dict) else {},
+        }
+    except (OSError, json.JSONDecodeError):
+        return {"index_version": 1, "entries": {}, "file_owners": {}}
+
+
+def _save_artifact_index(output_dir: Path, index: dict[str, Any]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    index_path = output_dir / ARTIFACT_INDEX_FILENAME
+    tmp_path = output_dir / f".vidprism_cache.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        tmp_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(index_path)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _owner_allows_reuse(
+    owner: Any,
+    *,
+    canonical_id: str,
+    cache_key: str,
+    schema_version: int,
+) -> bool:
+    """Allow overwriting a preferred filename only for the same source (same key or stale schema)."""
+    if not isinstance(owner, dict):
+        return False
+    if owner.get("canonical_id") != canonical_id:
+        return False
+    if owner.get("cache_key") == cache_key:
+        return True
+    return owner.get("schema_version") != schema_version
+
+
+def allocate_artifact_path(
+    output_dir: Path,
+    preferred_name: str,
+    *,
+    canonical_id: str,
+    cache_key: str,
+) -> Path:
+    """Allocate a collision-free output path while keeping single-video filenames clean.
+
+    When multiple sources share one `--out` directory (or distinct parameter sets collide on the
+    same readable name), appends a short source/key suffix so prior artifacts are never overwritten.
+    """
+    index = _load_artifact_index(output_dir)
+    owners = index["file_owners"]
+    schema_version = CACHE_SCHEMA_VERSION
+
+    candidate = output_dir / preferred_name
+    owner = owners.get(preferred_name)
+    if owner is None:
+        if not candidate.exists() or output_dir.name == canonical_id:
+            return candidate
+    elif _owner_allows_reuse(
+        owner,
+        canonical_id=canonical_id,
+        cache_key=cache_key,
+        schema_version=schema_version,
+    ):
+        return candidate
+
+    stem = Path(preferred_name).stem
+    suffix = Path(preferred_name).suffix
+    src_tag = _short_source_tag(canonical_id)
+    for tag in (src_tag, cache_key[:8], f"{src_tag}_{cache_key[:8]}"):
+        alt_name = f"{stem}_{tag}{suffix}"
+        alt_owner = owners.get(alt_name)
+        alt_path = output_dir / alt_name
+        if alt_owner is None and not alt_path.exists():
+            return alt_path
+        if alt_owner is not None and _owner_allows_reuse(
+            alt_owner,
+            canonical_id=canonical_id,
+            cache_key=cache_key,
+            schema_version=schema_version,
+        ):
+            return alt_path
+    return output_dir / f"{stem}_{src_tag}_{cache_key[:12]}{suffix}"
+
+
+def allocate_artifact_prefix(
+    output_dir: Path,
+    preferred_prefix: str,
+    *,
+    canonical_id: str,
+    cache_key: str,
+    ext: str,
+) -> str:
+    """Allocate a collision-free multi-file prefix (e.g. contact sheets) in `output_dir`."""
+    index = _load_artifact_index(output_dir)
+    owners = index["file_owners"]
+    schema_version = CACHE_SCHEMA_VERSION
+    ext_suffix = f".{ext.lstrip('.').lower()}"
+
+    def _prefix_free(prefix: str) -> bool:
+        sheet_pat = re.compile(rf"^{re.escape(prefix)}_\d+{re.escape(ext_suffix)}$", re.IGNORECASE)
+        for fname, owner in owners.items():
+            if sheet_pat.match(fname):
+                if not _owner_allows_reuse(
+                    owner,
+                    canonical_id=canonical_id,
+                    cache_key=cache_key,
+                    schema_version=schema_version,
+                ):
+                    return False
+        if output_dir.name != canonical_id and output_dir.is_dir():
+            for existing in output_dir.glob(f"{prefix}_*{ext_suffix}"):
+                if sheet_pat.match(existing.name) and existing.name not in owners:
+                    return False
+        return True
+
+    if _prefix_free(preferred_prefix):
+        return preferred_prefix
+
+    src_tag = _short_source_tag(canonical_id)
+    for tag in (src_tag, cache_key[:8], f"{src_tag}_{cache_key[:8]}"):
+        alt_prefix = f"{preferred_prefix}_{tag}"
+        if _prefix_free(alt_prefix):
+            return alt_prefix
+    return f"{preferred_prefix}_{src_tag}_{cache_key[:12]}"
+
+
+def lookup_artifact_cache(
+    output_dir: Path,
+    *,
+    canonical_id: str,
+    command: str,
+    params: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return verified cached artifact record matching current schema, source, command, and params."""
+    schema_version = CACHE_SCHEMA_VERSION
+    key = build_artifact_cache_key(canonical_id, command, params, schema_version=schema_version)
+    index = _load_artifact_index(output_dir)
+    entry = index["entries"].get(key)
+    if not isinstance(entry, dict):
+        return None
+    if (
+        entry.get("schema_version") != schema_version
+        or entry.get("canonical_id") != canonical_id
+        or entry.get("command") != command
+    ):
+        return None
+    files = entry.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    for fname in files:
+        if not isinstance(fname, str):
+            return None
+        fpath = output_dir / fname
+        if not fpath.is_file() or fpath.stat().st_size <= 0:
+            return None
+    return copy.deepcopy(entry)
+
+
+def store_artifact_cache(
+    output_dir: Path,
+    *,
+    canonical_id: str,
+    command: str,
+    params: dict[str, Any],
+    files: list[Path],
+    payload: dict[str, Any],
+    warnings: list[str] | None = None,
+) -> None:
+    """Persist an artifact cache contract record and file ownership mapping atomically."""
+    schema_version = CACHE_SCHEMA_VERSION
+    key = build_artifact_cache_key(canonical_id, command, params, schema_version=schema_version)
+    index = _load_artifact_index(output_dir)
+    rel_names = [f.name for f in files]
+    index["entries"][key] = {
+        "schema_version": schema_version,
+        "canonical_id": canonical_id,
+        "command": command,
+        "params": copy.deepcopy(params),
+        "files": rel_names,
+        "payload": copy.deepcopy(payload),
+        "warnings": list(warnings or []),
+        "updated_at": time.time(),
+    }
+    for fname in rel_names:
+        index["file_owners"][fname] = {
+            "canonical_id": canonical_id,
+            "cache_key": key,
+            "schema_version": schema_version,
+        }
+    _save_artifact_index(output_dir, index)

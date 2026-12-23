@@ -272,11 +272,12 @@ def test_frames_density_dense_and_fixed_fps_interval(sample_multiscene_mp4: Path
     assert "schema_version" not in cap_warm
     assert cap_warm["warnings"] == cap_res["warnings"]
 
-    # Outdated manifest schema_version triggers clean regeneration rather than stale hit.
-    manifest_file = Path(cap_res["sheets"][0]["path"]).parent / "sheet_2x2_ms1_iv1000_w640_full_manifest.json"
-    stale = json.loads(manifest_file.read_text(encoding="utf-8"))
-    stale["schema_version"] = 0
-    manifest_file.write_text(json.dumps(stale), encoding="utf-8")
+    # Outdated artifact index schema_version triggers clean regeneration rather than stale hit.
+    index_file = Path(cap_res["sheets"][0]["path"]).parent / ".vidprism_cache.json"
+    stale = json.loads(index_file.read_text(encoding="utf-8"))
+    for entry in stale["entries"].values():
+        entry["schema_version"] = 0
+    index_file.write_text(json.dumps(stale), encoding="utf-8")
     cap_rebuilt = run_frames(spec, cookies=CookieConfig(), grid="2x2", max_sheets=1, interval_sec=1.0)
     assert cap_rebuilt["cached"] is False
     assert cap_rebuilt["warnings"] == cap_res["warnings"]

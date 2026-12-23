@@ -7,10 +7,14 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import (
+    allocate_artifact_path,
+    build_artifact_cache_key,
     clip_cache_tag,
     find_cached_source,
     get_video_cache_dir,
+    lookup_artifact_cache,
     resolve_output_dir,
+    store_artifact_cache,
     touch_cache_meta,
 )
 from ..errors import ErrorCode, ExitCode, VidprismError, make_ffmpeg_missing_error
@@ -209,14 +213,31 @@ def run_watch(
     warnings: list[str] = list(target.warnings)
     c_tag = clip_cache_tag(clip_range)
     mb_tag = f"{max_mb:g}".replace(".", "p")
-    out_path = output_dir / f"watch_h{max_height}_mb{mb_tag}_{c_tag}.mp4"
+    cache_params: dict[str, Any] = {
+        "max_mb": round(max_mb, 3),
+        "max_height": max_height,
+        "max_fps": max_fps,
+        "clip": c_tag,
+    }
+    cache_key = build_artifact_cache_key(target.source.canonical_id, "watch", cache_params)
 
-    # 1. Cache hit check (reject muted cached output on remote videos unless silence was confirmed).
+    # 1. Cache hit check (contract-verified, audio-checked, and duration-guardrail enforced).
     silent_marker = cache_dir / "source" / _SILENT_MARKER
-    if not no_cache and out_path.is_file() and out_path.stat().st_size > 0:
-        cached_mb = out_path.stat().st_size / (1024 * 1024)
+    cached_entry = (
+        None
+        if no_cache
+        else lookup_artifact_cache(
+            output_dir,
+            canonical_id=target.source.canonical_id,
+            command="watch",
+            params=cache_params,
+        )
+    )
+    if cached_entry is not None:
+        cached_path = output_dir / cached_entry["files"][0]
+        cached_mb = cached_path.stat().st_size / (1024 * 1024)
         if cached_mb <= max_mb * 1.02:
-            cached_probe = probe_media(out_path, tools=resolved_tools)
+            cached_probe = probe_media(cached_path, tools=resolved_tools)
             cached_audio_ok = (
                 target.source.kind == "local"
                 or not cached_probe.probed
@@ -224,8 +245,29 @@ def run_watch(
                 or silent_marker.is_file()
             )
             if cached_audio_ok:
+                cached_dur = cached_probe.duration_sec
+                if cached_dur is None and clip_range is not None:
+                    cached_dur = clip_range.duration(None)
+                if not allow_long and cached_dur is not None and cached_dur > max_duration_sec:
+                    raise VidprismError(
+                        f"Video duration ({format_hms(cached_dur)}) exceeds the {format_hms(max_duration_sec)} watch guardrail.",
+                        code=ErrorCode.LONG_VIDEO_GUARDRAIL,
+                        component="guardrail",
+                        exit_code=ExitCode.RUNTIME_ERROR,
+                        fallback=(
+                            "Narrow with --start/--end (e.g. --start 00:00 --end 10:00), "
+                            "use `vidprism listen` or `vidprism frames` to skim first, "
+                            "or pass --allow-long to override."
+                        ),
+                        extra={
+                            "source": target.source,
+                            "duration_sec": round(cached_dur, 2),
+                            "duration_hms": format_hms(cached_dur),
+                            "max_duration_sec": max_duration_sec,
+                        },
+                    )
                 artifact = _build_artifact_dict(
-                    out_path,
+                    cached_path,
                     max_mb=max_mb,
                     clip_range=clip_range,
                     transcoded=False,
@@ -244,6 +286,14 @@ def run_watch(
                     payload={"artifact": artifact},
                     warnings=warnings,
                 )
+
+    preferred_name = f"watch_h{max_height}_fps{max_fps}_mb{mb_tag}_{c_tag}.mp4"
+    out_path = allocate_artifact_path(
+        output_dir,
+        preferred_name,
+        canonical_id=target.source.canonical_id,
+        cache_key=cache_key,
+    )
 
     # 2. Acquire source & enforce long-video guardrail before heavy work.
     range_already_applied = False
@@ -447,6 +497,14 @@ def run_watch(
         transcoded=transcoded,
         cached=False,
         tools=resolved_tools,
+    )
+    store_artifact_cache(
+        output_dir,
+        canonical_id=target.source.canonical_id,
+        command="watch",
+        params=cache_params,
+        files=[out_path],
+        payload={"artifact": artifact},
     )
     if artifact["size_mb"] > max_mb:
         warnings.append(

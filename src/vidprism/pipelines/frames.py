@@ -20,6 +20,13 @@ from ..output import format_filename_ts_ms, format_hms, parse_grid
 from ..providers.ytdlp import download_remote_media
 
 ImageFormat = Literal["jpg", "png"]
+DensityMode = Literal["auto", "sparse", "dense"]
+
+_DENSITY_SEC_PER_FRAME: dict[DensityMode, float] = {
+    "sparse": 28.0,
+    "auto": 14.0,
+    "dense": 3.0,
+}
 
 _PTS_TIME_RE = re.compile(r"pts_time:\s*(\d+(?:\.\d+)?)")
 _BG_COLOR = (17, 19, 24)
@@ -39,7 +46,7 @@ DEFAULT_SCENE_SETTLE_SEC = 0.85
 @dataclass(slots=True)
 class SelectedFrame:
     time_sec: float
-    source: Literal["anchor", "scene", "uniform"]
+    source: Literal["anchor", "scene", "uniform", "interval"]
     seek_sec: float | None = None
 
     @property
@@ -74,17 +81,75 @@ def _clip_tag(clip_range: ClipRange | None) -> str:
     return f"{start_s}-{end_s}"
 
 
-def compute_desired_frame_count(span_sec: float, cols: int, rows: int, max_sheets: int) -> int:
-    """Scale desired frame count smoothly to span duration and arbitrary grid capacity."""
+def compute_desired_frame_count(
+    span_sec: float,
+    cols: int,
+    rows: int,
+    max_sheets: int,
+    *,
+    density: DensityMode = "auto",
+) -> int:
+    """Scale desired frame count smoothly to span duration, density preset, and grid capacity."""
     cells_per_sheet = cols * rows
     max_total = cells_per_sheet * max_sheets
     if span_sec <= 1.0:
         return 1
-    ideal_sheets = min(max_sheets, max(1, math.ceil(span_sec / (cells_per_sheet * 14.0))))
+    sec_per_frame = _DENSITY_SEC_PER_FRAME[density]
+    ideal_sheets = min(max_sheets, max(1, math.ceil(span_sec / (cells_per_sheet * sec_per_frame))))
     target = ideal_sheets * cells_per_sheet
-    # Avoid sampling multiple redundant frames per second on ultra-short clips.
-    max_sensible_for_short = max(1, int(math.ceil(span_sec * 1.5)))
+    # Avoid sampling excessive redundant frames per second on ultra-short clips.
+    max_rate = 2.0 if density == "dense" else 1.5
+    max_sensible_for_short = max(1, int(math.ceil(span_sec * max_rate)))
     return max(1, min(max_total, target, max_sensible_for_short))
+
+
+def select_fixed_interval_timestamps(
+    span_start: float,
+    span_end: float,
+    interval_sec: float,
+    max_frames: int,
+    *,
+    display_offset: float = 0.0,
+) -> tuple[list[SelectedFrame], float, bool, int]:
+    """Select evenly spaced fixed-interval timestamps, capping cleanly across the full span.
+
+    Returns `(frames, effective_interval_sec, was_capped, requested_count)`.
+    """
+    span = max(0.0, span_end - span_start)
+    if span <= 0.1 or max_frames <= 1:
+        mid = round(span_start + span * 0.5, 3)
+        return (
+            [SelectedFrame(time_sec=round(mid + display_offset, 3), source="interval", seek_sec=mid)],
+            interval_sec,
+            False,
+            1,
+        )
+
+    safe_end = max(span_start, span_end - 0.1)
+    usable_span = max(0.0, safe_end - span_start)
+    requested_count = max(1, int(math.floor(usable_span / interval_sec + 1e-9)) + 1)
+
+    if requested_count <= max_frames:
+        frames = [
+            SelectedFrame(
+                time_sec=round(span_start + idx * interval_sec + display_offset, 3),
+                source="interval",
+                seek_sec=round(span_start + idx * interval_sec, 3),
+            )
+            for idx in range(requested_count)
+        ]
+        return frames, interval_sec, False, requested_count
+
+    effective_interval = usable_span / max(1, max_frames - 1)
+    frames = [
+        SelectedFrame(
+            time_sec=round(span_start + idx * effective_interval + display_offset, 3),
+            source="interval",
+            seek_sec=round(span_start + idx * effective_interval, 3),
+        )
+        for idx in range(max_frames)
+    ]
+    return frames, effective_interval, True, requested_count
 
 
 def select_hybrid_timestamps(
@@ -180,14 +245,15 @@ def detect_scene_changes(
     threshold: float,
     span_start: float,
     span_end: float,
+    density: DensityMode = "auto",
 ) -> list[float]:
     """Detect scene change timestamps using ffmpeg's native `select='gt(scene,T)'` filter.
 
-    Subsampling to 1 fps (2 fps for clips <= 15s) catches both hard cuts and smooth 1-2s
-    crossfades/dissolves while keeping long-video decoding fast.
+    Subsampling to 1 fps (2 fps for clips <= 15s, or <= 180s in dense mode) catches both hard
+    cuts and smooth 1-2s crossfades/dissolves while keeping long-video decoding fast.
     """
     span = max(0.0, span_end - span_start)
-    sample_fps = 2 if span <= 15.0 else 1
+    sample_fps = 2 if (span <= 15.0 or (density == "dense" and span <= 180.0)) else 1
     vf = f"fps={sample_fps},select='gt(scene,{threshold:.3f})',showinfo"
 
     args: list[str] = []
@@ -417,6 +483,9 @@ def run_frames(
     out_dir: Path | None = None,
     grid: str = "3x3",
     max_sheets: int = 4,
+    density: DensityMode = "auto",
+    interval_sec: float | None = None,
+    fps: float | None = None,
     scene_threshold: float = 0.30,
     scene_settle: float = DEFAULT_SCENE_SETTLE_SEC,
     tile_width: int | None = None,
@@ -430,6 +499,37 @@ def run_frames(
     if max_sheets < 1 or max_sheets > 20:
         raise VidprismError(
             f"--max-sheets must be between 1 and 20, got {max_sheets}.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    if interval_sec is not None and fps is not None:
+        raise VidprismError(
+            "Cannot combine --interval and --fps; provide one or the other.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    if interval_sec is not None and not (0.1 <= interval_sec <= 3600.0):
+        raise VidprismError(
+            f"--interval must be between 0.1 and 3600 seconds, got {interval_sec}.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    if fps is not None and not (0.001 <= fps <= 10.0):
+        raise VidprismError(
+            f"--fps must be between 0.001 and 10.0, got {fps}.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    fixed_interval: float | None = (
+        interval_sec if interval_sec is not None else (1.0 / fps if fps is not None else None)
+    )
+    if fixed_interval is not None and density != "auto":
+        raise VidprismError(
+            "Cannot combine --density with --interval/--fps; choose either scene-hybrid density or fixed-interval sampling.",
             code=ErrorCode.INVALID_ARGUMENT,
             component="frames",
             exit_code=ExitCode.USAGE,
@@ -566,9 +666,14 @@ def run_frames(
     # Mode A: Contact sheet generation.
     eff_tile_width = tile_width if tile_width is not None else default_tile_width(cols)
     c_tag = _clip_tag(clip_range)
-    thresh_tag = f"{int(round(scene_threshold * 100)):02d}"
-    settle_tag = f"{int(round(scene_settle * 100)):03d}"
-    sheet_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}_t{thresh_tag}_s{settle_tag}_w{eff_tile_width}_{c_tag}"
+    if fixed_interval is not None:
+        iv_ms = max(1, int(round(fixed_interval * 1000)))
+        sheet_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}_iv{iv_ms}_w{eff_tile_width}_{c_tag}"
+    else:
+        thresh_tag = f"{int(round(scene_threshold * 100)):02d}"
+        settle_tag = f"{int(round(scene_settle * 100)):03d}"
+        density_tag = f"_d{density}" if density != "auto" else ""
+        sheet_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}{density_tag}_t{thresh_tag}_s{settle_tag}_w{eff_tile_width}_{c_tag}"
     manifest_path = output_dir / f"{sheet_prefix}_manifest.json"
 
     if not no_cache and manifest_path.is_file():
@@ -614,25 +719,47 @@ def run_frames(
         display_offset = clip_range.start_sec if (clip_range is not None and range_already_applied) else 0.0
 
     span_sec = max(0.0, span_end - span_start)
-    desired_frames = compute_desired_frame_count(span_sec, cols, rows, max_sheets)
-
-    scene_ts = detect_scene_changes(
-        src_path,
-        tools=resolved_tools,
-        threshold=scene_threshold,
-        span_start=span_start,
-        span_end=span_end,
-    )
-    selected_frames, strategy = select_hybrid_timestamps(
-        span_start,
-        span_end,
-        scene_ts,
-        desired_frames,
-        settle_sec=scene_settle,
-        display_offset=display_offset,
-    )
-
     cells_per_sheet = cols * rows
+    max_total_frames = cells_per_sheet * max_sheets
+
+    scene_ts: list[float] = []
+    effective_interval: float | None = None
+    strategy: Literal["scene_hybrid", "uniform_fallback", "fixed_interval"]
+    if fixed_interval is not None:
+        selected_frames, effective_interval, was_capped, requested_count = select_fixed_interval_timestamps(
+            span_start,
+            span_end,
+            fixed_interval,
+            max_total_frames,
+            display_offset=display_offset,
+        )
+        strategy = "fixed_interval"
+        if was_capped:
+            warnings.append(
+                f"Requested fixed sampling (~{requested_count} frames at {fixed_interval:.2f}s interval) "
+                f"exceeded grid capacity ({max_total_frames} frames for {cols}x{rows} x {max_sheets} sheets); "
+                f"capped to {len(selected_frames)} evenly spaced frames ({effective_interval:.2f}s effective interval). "
+                "Increase --max-sheets / --grid or narrow with --start/--end for full density."
+            )
+    else:
+        desired_frames = compute_desired_frame_count(span_sec, cols, rows, max_sheets, density=density)
+        scene_ts = detect_scene_changes(
+            src_path,
+            tools=resolved_tools,
+            threshold=scene_threshold,
+            span_start=span_start,
+            span_end=span_end,
+            density=density,
+        )
+        selected_frames, strategy = select_hybrid_timestamps(
+            span_start,
+            span_end,
+            scene_ts,
+            desired_frames,
+            settle_sec=scene_settle,
+            display_offset=display_offset,
+        )
+
     sheets_out: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="vidprism_tiles_") as tmp_dir_str:
@@ -689,18 +816,24 @@ def run_frames(
                 }
             )
 
+    sampling_payload: dict[str, Any] = {
+        "strategy": strategy,
+        "density": "fixed" if fixed_interval is not None else density,
+        "scene_threshold": None if fixed_interval is not None else scene_threshold,
+        "scene_settle_sec": 0.0 if fixed_interval is not None else scene_settle,
+        "scene_candidates_found": len(scene_ts),
+        "frames_selected": len(selected_frames),
+        "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
+    }
+    if fixed_interval is not None and effective_interval is not None:
+        sampling_payload["interval_sec"] = round(fixed_interval, 3)
+        sampling_payload["effective_interval_sec"] = round(effective_interval, 3)
+
     payload: dict[str, Any] = {
         "mode": "contact_sheet",
         "grid": f"{cols}x{rows}",
         "tile_width": eff_tile_width,
-        "sampling": {
-            "strategy": strategy,
-            "scene_threshold": scene_threshold,
-            "scene_settle_sec": scene_settle,
-            "scene_candidates_found": len(scene_ts),
-            "frames_selected": len(selected_frames),
-            "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
-        },
+        "sampling": sampling_payload,
         "sheets": sheets_out,
         "cached": False,
     }

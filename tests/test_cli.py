@@ -56,7 +56,7 @@ def test_cli_full_local_workflow_and_clean(sample_multiscene_mp4: Path, tmp_path
     assert frames_data["grid"] == "4x2"
     assert Path(frames_data["sheets"][0]["path"]).parent == out_dir.resolve()
 
-    # 5. frames --at repeatable & comma-separated
+    # 5. frames --at repeatable & comma-separated + --fps fixed scan
     r_at = runner.invoke(
         cli,
         ["frames", str(sample_multiscene_mp4), "--at", "00:02,00:07", "--at", "10", "--json"],
@@ -65,6 +65,15 @@ def test_cli_full_local_workflow_and_clean(sample_multiscene_mp4: Path, tmp_path
     at_data = json.loads(r_at.output)
     assert at_data["mode"] == "single_frame"
     assert len(at_data["frames"]) == 3
+
+    r_fps = runner.invoke(
+        cli,
+        ["frames", str(sample_multiscene_mp4), "--grid", "3x2", "--max-sheets", "2", "--fps", "0.5", "--json"],
+    )
+    assert r_fps.exit_code == 0
+    fps_data = json.loads(r_fps.output)
+    assert fps_data["sampling"]["strategy"] == "fixed_interval"
+    assert fps_data["sampling"]["interval_sec"] == pytest.approx(2.0)
 
     # 6. clean with --target matching url_ / arbitrary canonical_id
     r_clean = runner.invoke(cli, ["clean", "--json"])

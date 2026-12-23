@@ -16,6 +16,7 @@ from vidprism.pipelines.frames import (
     compute_desired_frame_count,
     default_tile_width,
     run_frames,
+    select_fixed_interval_timestamps,
     select_hybrid_timestamps,
 )
 from vidprism.target import resolve_target
@@ -60,6 +61,32 @@ def test_compute_desired_frame_count_flexible_grids() -> None:
     assert compute_desired_frame_count(243.0, 3, 3, max_sheets=4) == 18
     assert compute_desired_frame_count(243.0, 5, 4, max_sheets=4) == 20
     assert compute_desired_frame_count(1800.0, 4, 3, max_sheets=4) == 48
+    # Dense preset unlocks multi-sheet coverage on fast-cut ~105s MVs; sparse trims long videos.
+    assert compute_desired_frame_count(105.6, 3, 4, max_sheets=8, density="auto") == 12
+    assert compute_desired_frame_count(105.6, 3, 4, max_sheets=8, density="dense") == 36
+    assert compute_desired_frame_count(600.0, 3, 3, max_sheets=4, density="sparse") == 27
+
+
+def test_select_fixed_interval_timestamps_exact_and_capped() -> None:
+    frames, eff_iv, capped, req = select_fixed_interval_timestamps(0.0, 12.0, 2.0, max_frames=12)
+    assert capped is False
+    assert req == 6
+    assert eff_iv == pytest.approx(2.0)
+    assert [f.time_sec for f in frames] == [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]
+    assert all(f.source == "interval" for f in frames)
+
+    # Capped case spreads frames evenly across the full span instead of truncating the tail.
+    capped_frames, capped_iv, was_capped, req_cap = select_fixed_interval_timestamps(
+        0.0, 105.6, 1.0, max_frames=36, display_offset=60.0
+    )
+    assert was_capped is True
+    assert req_cap == 106
+    assert len(capped_frames) == 36
+    assert capped_iv > 2.9
+    assert capped_frames[0].file_seek_sec == pytest.approx(0.0)
+    assert capped_frames[0].time_sec == pytest.approx(60.0)
+    assert capped_frames[-1].file_seek_sec == pytest.approx(105.5)
+    assert capped_frames[-1].time_sec == pytest.approx(165.5)
 
 
 def test_frames_multiscene_contact_sheet_and_cache(sample_multiscene_mp4: Path) -> None:
@@ -212,3 +239,39 @@ def test_frames_missing_ffmpeg_degrades(sample_multiscene_mp4: Path) -> None:
         run_frames(spec, cookies=CookieConfig(), tools=missing, no_cache=True)
     assert exc_info.value.code == ErrorCode.FFMPEG_MISSING
     assert exc_info.value.exit_code == ExitCode.MISSING_DEPENDENCY
+
+
+def test_frames_density_dense_and_fixed_fps_interval(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+
+    # 1. Fixed `--fps 1` on a 12s clip with 2x3 grid x 3 sheets (capacity 18) yields 12 frames across 2 sheets.
+    fps_res = run_frames(spec, cookies=CookieConfig(), grid="2x3", max_sheets=3, fps=1.0)
+    assert fps_res["status"] == "ok"
+    assert fps_res["sampling"]["strategy"] == "fixed_interval"
+    assert fps_res["sampling"]["density"] == "fixed"
+    assert fps_res["sampling"]["interval_sec"] == pytest.approx(1.0)
+    assert fps_res["sampling"]["frames_selected"] == 12
+    assert len(fps_res["sheets"]) == 2
+    assert fps_res["warnings"] == []
+
+    # 2. Fixed `--interval 1` with tight capacity (2x2 x 1 = 4) caps evenly across span and emits warning.
+    cap_res = run_frames(spec, cookies=CookieConfig(), grid="2x2", max_sheets=1, interval_sec=1.0)
+    assert cap_res["sampling"]["strategy"] == "fixed_interval"
+    assert cap_res["sampling"]["frames_selected"] == 4
+    assert cap_res["sampling"]["effective_interval_sec"] > 3.0
+    assert any("exceeded grid capacity" in w for w in cap_res["warnings"])
+
+    # 3. `--density dense` keeps separate cache namespace from default `auto`.
+    dense_res = run_frames(spec, cookies=CookieConfig(), grid="2x2", max_sheets=2, density="dense")
+    assert dense_res["sampling"]["density"] == "dense"
+    assert dense_res["sampling"]["frames_selected"] == 4
+    assert "_ddense_" in Path(dense_res["sheets"][0]["path"]).name
+
+    # 4. Mutually exclusive options raise structured INVALID_ARGUMENT.
+    with pytest.raises(VidprismError) as exc_both:
+        run_frames(spec, cookies=CookieConfig(), interval_sec=1.0, fps=1.0)
+    assert exc_both.value.code == ErrorCode.INVALID_ARGUMENT
+
+    with pytest.raises(VidprismError) as exc_combo:
+        run_frames(spec, cookies=CookieConfig(), density="dense", fps=1.0)
+    assert exc_combo.value.code == ErrorCode.INVALID_ARGUMENT

@@ -28,7 +28,7 @@ from .cookies import load_domain_cookies, resolve_cookies
 from .errors import DegradedItem, ErrorCode, ExitCode, VidprismError
 from .models import ClipRange, SourceInfo, build_envelope
 from .output import OutputFormat, emit_payload, ensure_utf8_stdio, parse_timecode
-from .pipelines.frames import DEFAULT_SCENE_SETTLE_SEC, ImageFormat, run_frames
+from .pipelines.frames import DEFAULT_SCENE_SETTLE_SEC, DensityMode, ImageFormat, run_frames
 from .pipelines.info import run_info
 from .pipelines.listen import AudioFormat, run_listen
 from .pipelines.watch import (
@@ -327,6 +327,9 @@ def listen_cmd(
 @click.argument("target", type=str)
 @click.option("--grid", type=str, default="3x3", show_default=True, help="Flexible contact sheet matrix COLS×ROWS (e.g. 2x2, 3x3, 4x3, 5x4, 6x4; 1..10 per axis).")
 @click.option("--max-sheets", type=int, default=4, show_default=True, help="Maximum number of contact sheets to generate.")
+@click.option("--density", type=click.Choice(["auto", "sparse", "dense"], case_sensitive=False), default="auto", show_default=True, help="Scene-hybrid sampling density preset (dense ~3s/frame for MVs/fast edits, sparse ~28s/frame).")
+@click.option("--interval", "interval_sec", type=float, default=None, help="Fixed sampling interval in seconds (e.g. 1, 2.5); skips scene detection.")
+@click.option("--fps", type=float, default=None, help="Fixed sampling rate in frames/sec (e.g. 1, 0.5); alias for --interval (1 / fps).")
 @click.option("--scene-threshold", type=float, default=0.30, show_default=True, help="Scene-change detection threshold (0.05-0.95).")
 @click.option("--scene-settle", type=float, default=DEFAULT_SCENE_SETTLE_SEC, show_default=True, help="Forward offset (seconds) after detected scene cuts so fade/crossfade transitions settle cleanly.")
 @click.option("--tile-width", type=int, default=None, help="Per-tile pixel width (auto-balanced by grid width if omitted).")
@@ -341,6 +344,9 @@ def frames_cmd(
     target: str,
     grid: str,
     max_sheets: int,
+    density: str,
+    interval_sec: float | None,
+    fps: float | None,
     scene_threshold: float,
     scene_settle: float,
     tile_width: int | None,
@@ -370,12 +376,16 @@ def frames_cmd(
             if piece:
                 at_timestamps.append(parse_timecode(piece))
     fmt_choice = cast(ImageFormat, cast(Literal["jpg", "png"], img_format.lower()))
+    density_choice = cast(DensityMode, cast(Literal["auto", "sparse", "dense"], density.lower()))
     return run_frames(
         target_spec,
         cookies=cookie_cfg,
         out_dir=out_dir,
         grid=grid,
         max_sheets=max_sheets,
+        density=density_choice,
+        interval_sec=interval_sec,
+        fps=fps,
         scene_threshold=scene_threshold,
         scene_settle=scene_settle,
         tile_width=tile_width,

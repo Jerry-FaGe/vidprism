@@ -140,6 +140,19 @@ def format_filename_ts(seconds: float) -> str:
     return f"{hours:02d}-{minutes:02d}-{secs:02d}"
 
 
+def format_filename_ts_ms(seconds: float) -> str:
+    """Format seconds into a collision-free millisecond timestamp `HH-MM-SS_mmm`.
+
+    Quantizes to integer milliseconds first so fractional timestamps (e.g. 83.5 vs 84.5,
+    83.85, or 59.9999) never mis-round the whole-second prefix separately from milliseconds.
+    """
+    total_ms = max(0, round(seconds * 1000))
+    whole_seconds, ms = divmod(total_ms, 1000)
+    hours, rem = divmod(whole_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}-{minutes:02d}-{secs:02d}_{ms:03d}"
+
+
 def parse_grid(value: str) -> tuple[int, int]:
     """Parse flexible `COLS×ROWS` grid spec (1..10 per axis, accepts x/X/×)."""
     match = _GRID_RE.match(value or "")

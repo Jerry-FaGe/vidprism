@@ -12,7 +12,14 @@ import pytest
 import yaml
 
 from vidprism.errors import ErrorCode, VidprismError
-from vidprism.output import format_filename_ts, format_hms, format_payload, parse_grid, parse_timecode
+from vidprism.output import (
+    format_filename_ts,
+    format_filename_ts_ms,
+    format_hms,
+    format_payload,
+    parse_grid,
+    parse_timecode,
+)
 
 
 def test_subprocess_emits_utf8_even_under_gbk_stdio(tmp_path: Path) -> None:
@@ -86,6 +93,25 @@ def test_format_hms_and_filename_ts() -> None:
     assert format_hms(156) == "02:36"
     assert format_hms(3723) == "01:02:03"
     assert format_filename_ts(156) == "00-02-36"
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (0.0, "00-00-00_000"),
+        (59.5, "00-00-59_500"),
+        (59.9999, "00-01-00_000"),
+        (60.5, "00-01-00_500"),
+        (83.5, "00-01-23_500"),
+        (83.85, "00-01-23_850"),
+        (84.5, "00-01-24_500"),
+        (85.5, "00-01-25_500"),
+        (86.5, "00-01-26_500"),
+        (3723.125, "01-02-03_125"),
+    ],
+)
+def test_format_filename_ts_ms_no_rounding_collision(seconds: float, expected: str) -> None:
+    assert format_filename_ts_ms(seconds) == expected
 
 
 @pytest.mark.parametrize(

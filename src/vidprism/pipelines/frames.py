@@ -16,7 +16,7 @@ from ..cache import find_cached_source, get_video_cache_dir, resolve_output_dir,
 from ..errors import ErrorCode, ExitCode, VidprismError
 from ..media_tools import MediaTools, detect_media_tools, probe_media, run_ffmpeg
 from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
-from ..output import format_filename_ts, format_hms, parse_grid
+from ..output import format_filename_ts_ms, format_hms, parse_grid
 from ..providers.ytdlp import download_remote_media
 
 ImageFormat = Literal["jpg", "png"]
@@ -475,8 +475,10 @@ def run_frames(
     if at_timestamps:
         ext = img_format
         # Fast cache check if all requested frames already exist.
+        # Use millisecond-quantized `at_HH-MM-SS_mmm` filenames to prevent half-second rounding
+        # collisions and isolate cleanly from legacy `frame_*` cache entries.
         expected_paths = [
-            output_dir / f"frame_{format_filename_ts(ts)}_{int(round((ts % 1) * 1000)):03d}.{ext}"
+            output_dir / f"at_{format_filename_ts_ms(ts)}.{ext}"
             for ts in at_timestamps
         ]
         if not no_cache and all(p.is_file() and p.stat().st_size > 0 for p in expected_paths):
@@ -486,7 +488,7 @@ def run_frames(
                     w, h = im.size
                 cached_frames.append(
                     {
-                        "time_sec": round(ts, 2),
+                        "time_sec": round(ts, 3),
                         "time_hms": format_hms(ts),
                         "path": str(p),
                         "width": w,
@@ -544,7 +546,7 @@ def run_frames(
                 w, h = im.size
             extracted_frames.append(
                 {
-                    "time_sec": round(eff_ts, 2),
+                    "time_sec": round(eff_ts, 3),
                     "time_hms": format_hms(eff_ts),
                     "path": str(out_path),
                     "width": w,

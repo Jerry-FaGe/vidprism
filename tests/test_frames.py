@@ -134,6 +134,53 @@ def test_frames_single_frame_at_zoom_and_cache(sample_multiscene_mp4: Path) -> N
     assert res2["cached"] is True
 
 
+def test_frames_at_adjacent_half_seconds_no_collision_and_exact_cache(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    """Regression test: adjacent half-second `--at` timestamps must never collide or poison cache."""
+    spec = resolve_target(str(sample_multiscene_mp4))
+    timestamps = [1.5, 2.5, 3.5, 4.5]
+
+    # 1. Forward batch produces 4 distinct files matching exact millisecond names.
+    fwd_dir = tmp_path / "fwd"
+    fwd = run_frames(spec, cookies=CookieConfig(), out_dir=fwd_dir, at_timestamps=timestamps)
+    assert fwd["status"] == "ok"
+    assert fwd["cached"] is False
+    fwd_paths = [Path(fr["path"]) for fr in fwd["frames"]]
+    assert len({p.name for p in fwd_paths}) == 4
+    assert [p.name for p in fwd_paths] == [
+        "at_00-00-01_500.jpg",
+        "at_00-00-02_500.jpg",
+        "at_00-00-03_500.jpg",
+        "at_00-00-04_500.jpg",
+    ]
+    assert len(list(fwd_dir.glob("*.jpg"))) == 4
+
+    # 2. Reverse batch produces identical bytes for each timestamp.
+    rev_dir = tmp_path / "rev"
+    rev = run_frames(spec, cookies=CookieConfig(), out_dir=rev_dir, at_timestamps=list(reversed(timestamps)))
+    rev_by_ts = {fr["time_sec"]: Path(fr["path"]).read_bytes() for fr in rev["frames"]}
+
+    # 3. Solo extraction in isolated dirs and warm cache lookup in `fwd_dir` match byte-for-byte.
+    for ts, batch_path in zip(timestamps, fwd_paths, strict=True):
+        solo_dir = tmp_path / f"solo_{ts}"
+        solo = run_frames(spec, cookies=CookieConfig(), out_dir=solo_dir, at_timestamps=[ts], no_cache=True)
+        solo_bytes = Path(solo["frames"][0]["path"]).read_bytes()
+        assert batch_path.read_bytes() == solo_bytes
+        assert rev_by_ts[ts] == solo_bytes
+
+        warm = run_frames(spec, cookies=CookieConfig(), out_dir=fwd_dir, at_timestamps=[ts])
+        assert warm["cached"] is True
+        assert Path(warm["frames"][0]["path"]) == batch_path
+        assert Path(warm["frames"][0]["path"]).read_bytes() == solo_bytes
+
+    # 4. Fractional timestamp >= .50 (e.g. 3.85s) must keep whole second 3, not round up to 4.
+    frac_dir = tmp_path / "frac"
+    frac = run_frames(spec, cookies=CookieConfig(), out_dir=frac_dir, at_timestamps=[3.85])
+    assert Path(frac["frames"][0]["path"]).name == "at_00-00-03_850.jpg"
+
+
 def test_frames_remote_range_applied_preserves_original_timestamps(
     sample_multiscene_mp4: Path,
     monkeypatch: pytest.MonkeyPatch,

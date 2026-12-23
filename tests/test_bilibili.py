@@ -42,6 +42,27 @@ def test_summarize_danmaku_xml_peaks_and_keywords() -> None:
     assert summary["high_energy_peaks"][1]["samples"][0] == "神转场"
 
 
+def test_summarize_danmaku_xml_normalizes_keyword_casing_and_whitespace() -> None:
+    xml_body = """<?xml version="1.0" encoding="UTF-8"?>
+<i>
+  <d p="10.0,1,25,16777215,1700000000,0,u1,1">kksk</d>
+  <d p="11.0,1,25,16777215,1700000001,0,u2,2">Kksk!</d>
+  <d p="12.0,1,25,16777215,1700000002,0,u3,3">KKsK</d>
+  <d p="13.0,1,25,16777215,1700000003,0,u4,4">kksk</d>
+  <d p="14.0,1,25,16777215,1700000004,0,u5,5">GPT  太强了</d>
+  <d p="15.0,1,25,16777215,1700000005,0,u6,6">gpt 太强了！</d>
+  <d p="16.0,1,25,16777215,1700000006,0,u7,7">aAaAa</d>
+  <d p="17.0,1,25,16777215,1700000007,0,u8,8">aAaAa</d>
+</i>
+"""
+    summary = summarize_danmaku_xml(xml_body, bucket_sec=15, max_peaks=2, max_keywords=5)
+    assert summary["total_fetched"] == 8
+    # kksk / Kksk / KKsK collapse into a single keyword slot displaying the dominant form `kksk`.
+    assert summary["top_keywords"] == ["kksk", "gpt 太强了"]
+    # Peak samples keep original danmaku phrasing.
+    assert "kksk" in summary["high_energy_peaks"][0]["samples"]
+
+
 def _mock_nav_response() -> httpx.Response:
     return httpx.Response(
         200,

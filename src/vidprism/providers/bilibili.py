@@ -599,19 +599,27 @@ def summarize_danmaku_xml(
     if not entries:
         return {"total_fetched": 0, "top_keywords": [], "high_energy_peaks": []}
 
-    # Top recurring phrases (normalized exact phrases; avoids heavy NLP dependency).
+    # Top recurring phrases (case-insensitive & whitespace-normalized; avoids heavy NLP dependency).
     phrase_counts: Counter[str] = Counter()
+    phrase_variants: dict[str, Counter[str]] = {}
     for _, txt in entries:
-        norm = txt.strip(" !！?？。.,，~～")
+        norm = _WHITESPACE_RE.sub(" ", txt.strip(" !！?？。.,，~～")).strip()
         if not norm or len(norm) > 24:
             continue
-        if _DANMAKU_NOISE_RE.match(norm) or _DANMAKU_REPEAT_RE.match(norm) or norm in _STOP_PHRASES:
+        key = norm.casefold()
+        if _DANMAKU_NOISE_RE.match(norm) or _DANMAKU_REPEAT_RE.match(key) or key in _STOP_PHRASES:
             continue
-        phrase_counts[norm] += 1
+        phrase_counts[key] += 1
+        variants = phrase_variants.setdefault(key, Counter())
+        variants[norm] += 1
 
-    top_keywords = [phrase for phrase, count in phrase_counts.most_common(max_keywords) if count >= 2]
+    def _display_phrase(key: str) -> str:
+        variants = phrase_variants[key]
+        return min(variants.items(), key=lambda kv: (-kv[1], kv[0] != key, kv[0]))[0]
+
+    top_keywords = [_display_phrase(key) for key, count in phrase_counts.most_common(max_keywords) if count >= 2]
     if not top_keywords:
-        top_keywords = [phrase for phrase, _ in phrase_counts.most_common(min(5, max_keywords))]
+        top_keywords = [_display_phrase(key) for key, _ in phrase_counts.most_common(min(5, max_keywords))]
 
     # Bucket danmaku into `bucket_sec` windows to identify high-energy peaks.
     buckets: dict[int, list[tuple[float, str]]] = {}

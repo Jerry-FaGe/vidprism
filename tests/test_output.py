@@ -16,6 +16,7 @@ from vidprism.output import (
     format_filename_ts,
     format_filename_ts_ms,
     format_hms,
+    format_hms_ms,
     format_payload,
     parse_grid,
     parse_timecode,
@@ -93,6 +94,10 @@ def test_format_hms_and_filename_ts() -> None:
     assert format_hms(156) == "02:36"
     assert format_hms(3723) == "01:02:03"
     assert format_filename_ts(156) == "00-02-36"
+    assert format_hms_ms(0) == "00:00.000"
+    assert format_hms_ms(3.6) == "00:03.600"
+    assert format_hms_ms(59.9999) == "01:00.000"
+    assert format_hms_ms(3723.125) == "01:02:03.125"
 
 
 @pytest.mark.parametrize(

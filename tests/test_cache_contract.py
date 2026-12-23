@@ -43,7 +43,9 @@ def _is_cached(data: dict[str, Any]) -> bool:
 
 _PRODUCTS = [
     pytest.param("frames", ("--at", "1"), id="single"),
+    pytest.param("frames", ("--frame", "12"), id="frame_index"),
     pytest.param("frames", ("--grid", "2x1", "--interval", "4", "--tile-width", "160"), id="sheet"),
+    pytest.param("frames", ("--grid", "2x1", "--frame-range", "10:11", "--tile-width", "160"), id="frame_range"),
     pytest.param("listen", ("--format", "wav"), id="wav"),
     pytest.param("watch", (), id="mp4"),
 ]

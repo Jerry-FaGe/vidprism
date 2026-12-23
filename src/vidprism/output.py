@@ -132,6 +132,19 @@ def format_hms(seconds: float | None) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+def format_hms_ms(seconds: float | None) -> str:
+    """Format seconds with millisecond precision into `MM:SS.mmm` (or `HH:MM:SS.mmm`)."""
+    if seconds is None:
+        return "00:00.000"
+    total_ms = max(0, round(seconds * 1000))
+    whole_seconds, ms = divmod(total_ms, 1000)
+    hours, rem = divmod(whole_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms:03d}"
+    return f"{minutes:02d}:{secs:02d}.{ms:03d}"
+
+
 def format_filename_ts(seconds: float) -> str:
     """Format seconds into a filesystem-safe timestamp `HH-MM-SS`."""
     total = max(0, int(round(seconds)))

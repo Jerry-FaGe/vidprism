@@ -14,10 +14,14 @@ from vidprism.media_tools import MediaTools
 from vidprism.models import ClipRange
 from vidprism.pipelines.frames import (
     _GUTTER,
+    FrameRange,
     compute_desired_frame_count,
     default_tile_width,
+    parse_frame_index,
+    parse_frame_range,
     run_frames,
     select_fixed_interval_timestamps,
+    select_frame_range_indices,
     select_hybrid_timestamps,
 )
 from vidprism.target import resolve_target
@@ -296,3 +300,138 @@ def test_frames_density_dense_and_fixed_fps_interval(sample_multiscene_mp4: Path
     with pytest.raises(VidprismError) as exc_combo:
         run_frames(spec, cookies=CookieConfig(), density="dense", fps=1.0)
     assert exc_combo.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+def test_parse_frame_helpers_and_range_selection() -> None:
+    assert parse_frame_index("0") == 0
+    assert parse_frame_index("386") == 386
+    with pytest.raises(VidprismError):
+        parse_frame_index("-1")
+    with pytest.raises(VidprismError):
+        parse_frame_index("3.5")
+
+    assert parse_frame_range("383:390") == FrameRange(383, 390)
+    assert parse_frame_range("10-12") == FrameRange(10, 12)
+    with pytest.raises(VidprismError):
+        parse_frame_range("20:10")
+
+    exact, capped, req = select_frame_range_indices(10, 17, max_frames=8)
+    assert exact == [10, 11, 12, 13, 14, 15, 16, 17]
+    assert capped is False
+    assert req == 8
+
+    sampled, capped2, req2 = select_frame_range_indices(0, 100, max_frames=6)
+    assert capped2 is True
+    assert req2 == 101
+    assert sampled[0] == 0 and sampled[-1] == 100 and len(sampled) == 6
+
+
+def test_frames_exact_index_and_frame_range_sheet(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    """Native `--frame` and `--frame-range` decode exact 0-indexed frames with real PTS and caching."""
+    spec = resolve_target(str(sample_multiscene_mp4))
+
+    # 1. Exact `--frame` across the 3.0s scene cut (24fps -> frame 71 vs frame 72).
+    f_out = tmp_path / "idx"
+    res1 = run_frames(spec, cookies=CookieConfig(), out_dir=f_out, frame_indices=[71, 72], img_format="png")
+    assert res1["status"] == "ok"
+    assert res1["mode"] == "single_frame"
+    assert res1["cached"] is False
+    fr71, fr72 = res1["frames"]
+    assert fr71["frame_index"] == 71
+    assert fr72["frame_index"] == 72
+    assert fr71["time_sec"] == pytest.approx(71 / 24, abs=0.02)
+    assert fr72["time_sec"] == pytest.approx(72 / 24, abs=0.02)
+    assert Path(fr71["path"]).name == "frame_f000071.png"
+    assert Path(fr72["path"]).name == "frame_f000072.png"
+    assert Path(fr71["path"]).read_bytes() != Path(fr72["path"]).read_bytes()
+
+    # Reversed request hits cache in reversed order.
+    res_rev = run_frames(spec, cookies=CookieConfig(), out_dir=f_out, frame_indices=[72, 71], img_format="png")
+    assert res_rev["cached"] is True
+    assert [f["frame_index"] for f in res_rev["frames"]] == [72, 71]
+
+    # Out-of-range frame index raises structured INVALID_ARGUMENT.
+    with pytest.raises(VidprismError) as exc_oob:
+        run_frames(spec, cookies=CookieConfig(), out_dir=f_out, frame_indices=[9999])
+    assert exc_oob.value.code == ErrorCode.INVALID_ARGUMENT
+
+    # 2. `--frame-range` contact sheet includes exact frame indices and millisecond timestamps.
+    r_out = tmp_path / "frange"
+    sheet_res = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=r_out,
+        grid="4x2",
+        max_sheets=1,
+        frame_range=FrameRange(70, 77),
+    )
+    assert sheet_res["status"] == "ok"
+    assert sheet_res["sampling"]["strategy"] == "frame_range"
+    assert sheet_res["sampling"]["frame_range"] == {"start_frame": 70, "end_frame": 77}
+    sheet_frames = sheet_res["sheets"][0]["frames"]
+    assert [f["frame_index"] for f in sheet_frames] == list(range(70, 78))
+    assert "." in sheet_frames[0]["time_hms"]
+    assert "." in sheet_res["sheets"][0]["time_range"]
+
+    # Cache hit preserves everything.
+    sheet_warm = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=r_out,
+        grid="4x2",
+        max_sheets=1,
+        frame_range=FrameRange(70, 77),
+    )
+    assert sheet_warm["cached"] is True
+    assert sheet_warm["sheets"][0]["frames"] == sheet_frames
+
+    # Tail exceeding video length truncates gracefully with a warning.
+    tail_res = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / "tail",
+        grid="4x2",
+        max_sheets=1,
+        frame_range=FrameRange(284, 305),
+    )
+    assert tail_res["status"] == "ok"
+    assert len(tail_res["sheets"][0]["frames"]) < 22
+    assert any("exceeded video length" in w for w in tail_res["warnings"])
+
+
+def test_frames_high_fps_short_clip_and_millisecond_sheet_labels(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    """High-fps sampling (e.g. 60fps on 0.1s span) works and renders distinct millisecond labels."""
+    spec = resolve_target(str(sample_multiscene_mp4))
+    res = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / "hf",
+        grid="3x2",
+        max_sheets=1,
+        fps=60.0,
+        clip_range=ClipRange(start_sec=3.6, end_sec=3.7),
+    )
+    assert res["status"] == "ok"
+    assert res["sampling"]["strategy"] == "fixed_interval"
+    assert res["sampling"]["frames_selected"] == 6
+    sheet = res["sheets"][0]
+    hms_labels = [f["time_hms"] for f in sheet["frames"]]
+    assert all("." in lbl for lbl in hms_labels)
+    assert len(set(hms_labels)) == 6
+    assert sheet["time_range"].startswith("00:03.600-")
+    assert sheet["time_range"] != "00:04-00:04"
+
+    # Mutually exclusive mode combinations fail cleanly.
+    with pytest.raises(VidprismError) as exc_mix:
+        run_frames(spec, cookies=CookieConfig(), at_timestamps=[1.0], frame_indices=[10])
+    assert exc_mix.value.code == ErrorCode.INVALID_ARGUMENT
+
+    with pytest.raises(VidprismError) as exc_mix2:
+        run_frames(spec, cookies=CookieConfig(), frame_range=FrameRange(0, 5), fps=10.0)
+    assert exc_mix2.value.code == ErrorCode.INVALID_ARGUMENT

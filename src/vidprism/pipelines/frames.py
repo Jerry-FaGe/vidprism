@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +27,7 @@ from ..cache import (
 from ..errors import ErrorCode, ExitCode, VidprismError
 from ..media_tools import MediaTools, detect_media_tools, probe_media, run_ffmpeg
 from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
-from ..output import format_filename_ts_ms, format_hms, parse_grid
+from ..output import format_filename_ts_ms, format_hms, format_hms_ms, parse_grid
 from ..providers.ytdlp import download_remote_media
 
 ImageFormat = Literal["jpg", "png"]
@@ -56,12 +57,94 @@ DEFAULT_SCENE_SETTLE_SEC = 0.85
 @dataclass(slots=True)
 class SelectedFrame:
     time_sec: float
-    source: Literal["anchor", "scene", "uniform", "interval"]
+    source: Literal["anchor", "scene", "uniform", "interval", "frame"]
     seek_sec: float | None = None
+    frame_index: int | None = None
 
     @property
     def file_seek_sec(self) -> float:
         return self.time_sec if self.seek_sec is None else self.seek_sec
+
+
+@dataclass(slots=True)
+class FrameRange:
+    """Inclusive 0-indexed frame number range."""
+
+    start_frame: int
+    end_frame: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {"start_frame": self.start_frame, "end_frame": self.end_frame}
+
+
+_FRAME_RANGE_RE = re.compile(r"^\s*(\d+)\s*[:\-]\s*(\d+)\s*$")
+
+
+def parse_frame_index(value: str | int) -> int:
+    """Parse a non-negative 0-indexed frame number."""
+    raw = str(value).strip()
+    if not raw or not raw.isdigit():
+        raise VidprismError(
+            f"Invalid frame index '{value}'. Expected a non-negative integer (e.g. 0, 385).",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    return int(raw)
+
+
+def parse_frame_range(value: str) -> FrameRange:
+    """Parse an inclusive 0-indexed frame range `START:END` (or `START-END`)."""
+    match = _FRAME_RANGE_RE.match(value or "")
+    if not match:
+        raise VidprismError(
+            f"Invalid --frame-range '{value}'. Expected START:END (e.g. 383:390).",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    start_f = int(match.group(1))
+    end_f = int(match.group(2))
+    if end_f < start_f:
+        raise VidprismError(
+            f"Invalid --frame-range '{value}': end frame ({end_f}) must be >= start frame ({start_f}).",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    return FrameRange(start_frame=start_f, end_frame=end_f)
+
+
+def select_frame_range_indices(start_frame: int, end_frame: int, max_frames: int) -> tuple[list[int], bool, int]:
+    """Select inclusive integer frame indices within `max_frames`, spreading evenly if capped."""
+    requested = end_frame - start_frame + 1
+    if requested <= max_frames:
+        return list(range(start_frame, end_frame + 1)), False, requested
+    if max_frames <= 1:
+        mid = start_frame + (end_frame - start_frame) // 2
+        return [mid], requested > 1, requested
+    step = (end_frame - start_frame) / (max_frames - 1)
+    indices = [start_frame + round(i * step) for i in range(max_frames)]
+    # Guarantee strictly unique indices in order while preserving endpoints.
+    deduped = list(dict.fromkeys(indices))
+    return deduped, True, requested
+
+
+def _build_select_expr(sorted_indices: list[int]) -> str:
+    """Compress sorted frame indices into a concise ffmpeg `select` expression."""
+    if not sorted_indices:
+        return "0"
+    runs: list[tuple[int, int]] = []
+    run_start = run_end = sorted_indices[0]
+    for idx in sorted_indices[1:]:
+        if idx == run_end + 1:
+            run_end = idx
+        else:
+            runs.append((run_start, run_end))
+            run_start = run_end = idx
+    runs.append((run_start, run_end))
+    parts = [f"eq(n,{a})" if a == b else f"between(n,{a},{b})" for a, b in runs]
+    return "+".join(parts)
 
 
 _MAX_DEFAULT_SHEET_WIDTH = 2048
@@ -118,11 +201,12 @@ def select_fixed_interval_timestamps(
     Returns `(frames, effective_interval_sec, was_capped, requested_count)`.
     """
     span = max(0.0, span_end - span_start)
-    safe_end = max(span_start, span_end - 0.1)
+    tail_guard = min(0.1, span * 0.05)
+    safe_end = max(span_start, span_end - tail_guard)
     usable_span = max(0.0, safe_end - span_start)
     requested_count = max(1, int(math.floor(usable_span / interval_sec + 1e-9)) + 1)
 
-    if span <= 0.1 or max_frames <= 1:
+    if span <= 0.005 or max_frames <= 1:
         mid = round(span_start + span * 0.5, 3)
         was_capped = max_frames <= 1 and requested_count > 1
         eff_interval = usable_span if (was_capped and usable_span > 0) else interval_sec
@@ -322,6 +406,83 @@ def _extract_single_frame_file(
     return proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
 
 
+def _extract_frames_by_index(
+    src_path: Path,
+    sorted_indices: list[int],
+    dest_dir: Path,
+    *,
+    tools: MediaTools,
+    tile_width: int | None = None,
+    img_format: ImageFormat = "jpg",
+    quality_level: int = 2,
+) -> dict[int, tuple[Path, float | None]]:
+    """Extract exact 0-indexed decoded frames in a single pass via ffmpeg `select` + `showinfo`.
+
+    Returns `{frame_index: (extracted_path, decoded_pts_sec)}` for all frames that exist in the video.
+    """
+    if not sorted_indices:
+        return {}
+    select_expr = _build_select_expr(sorted_indices)
+    vf_parts = [f"select='{select_expr}'", "showinfo"]
+    if tile_width is not None:
+        vf_parts.append(f"scale={tile_width}:-2")
+    vf = ",".join(vf_parts)
+
+    pattern = dest_dir / f"seq_%05d.{img_format}"
+    args: list[str] = [
+        "-y",
+        "-i",
+        str(src_path),
+        "-an",
+        "-vf",
+        vf,
+        "-fps_mode",
+        "passthrough",
+        "-frames:v",
+        str(len(sorted_indices)),
+    ]
+    if img_format == "jpg":
+        args.extend(["-q:v", str(quality_level)])
+    args.append(str(pattern))
+
+    proc = run_ffmpeg(
+        args,
+        tools,
+        command="frames",
+        reason="exact frame-index extraction",
+        timeout=300.0,
+        check=False,
+    )
+    pts_list: list[float] = []
+    for match in _PTS_TIME_RE.finditer(proc.stderr or ""):
+        try:
+            pts_list.append(float(match.group(1)))
+        except ValueError:
+            continue
+
+    extracted: dict[int, tuple[Path, float | None]] = {}
+    for seq_num, frame_idx in enumerate(sorted_indices, start=1):
+        img_file = dest_dir / f"seq_{seq_num:05d}.{img_format}"
+        if img_file.is_file() and img_file.stat().st_size > 0:
+            pts_val = pts_list[seq_num - 1] if (seq_num - 1) < len(pts_list) else None
+            extracted[frame_idx] = (img_file, pts_val)
+    return extracted
+
+
+def _should_use_subsecond_labels(frames: list[SelectedFrame]) -> bool:
+    """Switch contact-sheet labels to millisecond precision when whole-second labels would collide or blur."""
+    if not frames:
+        return False
+    if any(f.frame_index is not None for f in frames):
+        return True
+    if (frames[-1].time_sec - frames[0].time_sec) < 10.0:
+        return True
+    if any((frames[i + 1].time_sec - frames[i].time_sec) < 1.0 for i in range(len(frames) - 1)):
+        return True
+    hms_labels = [format_hms(f.time_sec) for f in frames]
+    return len(set(hms_labels)) < len(hms_labels)
+
+
 def _compose_contact_sheet(
     tile_entries: list[tuple[SelectedFrame, Path]],
     *,
@@ -361,9 +522,16 @@ def _compose_contact_sheet(
     badge_font = _load_font(max(12, min(20, int(tile_width * 0.034))))
     cell_font = _load_font(max(10, min(15, int(tile_width * 0.024))))
 
-    t_start = format_hms(opened[0][0].time_sec) if opened else "00:00"
-    t_end = format_hms(opened[-1][0].time_sec) if opened else "00:00"
-    header_text = f"Sheet {sheet_index}/{total_sheets}  |  {t_start} - {t_end}  |  {cols}x{rows}  |  {canonical_id}"
+    sheet_frames = [f for f, _ in opened]
+    use_subsec = _should_use_subsecond_labels(sheet_frames)
+    ts_fmt = format_hms_ms if use_subsec else format_hms
+    t_start = ts_fmt(opened[0][0].time_sec) if opened else ts_fmt(0.0)
+    t_end = ts_fmt(opened[-1][0].time_sec) if opened else ts_fmt(0.0)
+    if opened and opened[0][0].frame_index is not None and opened[-1][0].frame_index is not None:
+        frame_span = f"F{opened[0][0].frame_index}-F{opened[-1][0].frame_index}  |  "
+    else:
+        frame_span = ""
+    header_text = f"Sheet {sheet_index}/{total_sheets}  |  {frame_span}{t_start} - {t_end}  |  {cols}x{rows}  |  {canonical_id}"
     draw.text((12, (_HEADER_HEIGHT - 16) // 2), header_text, fill=_TEXT_COLOR + (255,), font=header_font)
 
     frames_meta: list[dict[str, Any]] = []
@@ -394,7 +562,8 @@ def _compose_contact_sheet(
         )
 
         cell_label = f"r{r + 1}c{c + 1}"
-        ts_label = format_hms(frame.time_sec)
+        ts_label = ts_fmt(frame.time_sec)
+        badge_label = f"F{frame.frame_index} · {ts_label}" if frame.frame_index is not None else ts_label
 
         # Top-left subtle cell coordinate pill.
         c_bbox = draw.textbbox((0, 0), cell_label, font=cell_font)
@@ -407,8 +576,8 @@ def _compose_contact_sheet(
         )
         draw.text((x + 11, y + 8), cell_label, fill=_MUTED_TEXT_COLOR + (255,), font=cell_font)
 
-        # Bottom-left high-contrast timestamp badge.
-        t_bbox = draw.textbbox((0, 0), ts_label, font=badge_font)
+        # Bottom-left high-contrast timestamp (and frame index when present) badge.
+        t_bbox = draw.textbbox((0, 0), badge_label, font=badge_font)
         tw = t_bbox[2] - t_bbox[0]
         th = t_bbox[3] - t_bbox[1]
         bx0 = x + 6
@@ -416,16 +585,17 @@ def _compose_contact_sheet(
         by0 = by1 - th - 10
         bx1 = bx0 + tw + 14
         draw.rounded_rectangle([bx0, by0, bx1, by1], radius=5, fill=_BADGE_BG)
-        draw.text((bx0 + 7, by0 + 4), ts_label, fill=_TEXT_COLOR + (255,), font=badge_font)
+        draw.text((bx0 + 7, by0 + 4), badge_label, fill=_TEXT_COLOR + (255,), font=badge_font)
 
-        frames_meta.append(
-            {
-                "cell": cell_label,
-                "time_sec": frame.time_sec,
-                "time_hms": ts_label,
-                "source": frame.source,
-            }
-        )
+        meta_entry: dict[str, Any] = {
+            "cell": cell_label,
+            "time_sec": frame.time_sec,
+            "time_hms": ts_label,
+            "source": frame.source,
+        }
+        if frame.frame_index is not None:
+            meta_entry["frame_index"] = frame.frame_index
+        frames_meta.append(meta_entry)
 
     final_img = canvas.convert("RGB")
     tmp_path = out_path.with_suffix(f".tmp.{img_format}")
@@ -495,11 +665,13 @@ def run_frames(
     tile_width: int | None = None,
     clip_range: ClipRange | None = None,
     at_timestamps: list[float] | None = None,
+    frame_indices: list[int] | None = None,
+    frame_range: FrameRange | None = None,
     img_format: ImageFormat = "jpg",
     no_cache: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """Execute Shelf 3 (`frames`): contact sheets or `--at` high-res single-frame zoom."""
+    """Execute Shelf 3 (`frames`): contact sheets, `--at` timestamp zoom, or native `--frame` indexing."""
     if max_sheets < 1 or max_sheets > 20:
         raise VidprismError(
             f"--max-sheets must be between 1 and 20, got {max_sheets}.",
@@ -507,6 +679,44 @@ def run_frames(
             component="frames",
             exit_code=ExitCode.USAGE,
         )
+    active_special_modes = sum(bool(x) for x in (at_timestamps, frame_indices, frame_range))
+    if active_special_modes > 1:
+        raise VidprismError(
+            "Cannot combine --at, --frame, and --frame-range; choose one mode.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    if frame_indices is not None:
+        if any(idx < 0 for idx in frame_indices):
+            raise VidprismError(
+                "All --frame indices must be non-negative integers.",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
+        if len(frame_indices) > 200:
+            raise VidprismError(
+                f"Too many --frame indices ({len(frame_indices)}); maximum is 200 per call.",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
+    if frame_range is not None:
+        if frame_range.start_frame < 0 or frame_range.end_frame < frame_range.start_frame:
+            raise VidprismError(
+                f"Invalid --frame-range {frame_range.start_frame}:{frame_range.end_frame}.",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
+        if clip_range is not None or interval_sec is not None or fps is not None or density != "auto":
+            raise VidprismError(
+                "Cannot combine --frame-range with --start/--end, --interval/--fps, or --density.",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
     if interval_sec is not None and fps is not None:
         raise VidprismError(
             "Cannot combine --interval and --fps; provide one or the other.",
@@ -514,16 +724,16 @@ def run_frames(
             component="frames",
             exit_code=ExitCode.USAGE,
         )
-    if interval_sec is not None and not (0.1 <= interval_sec <= 3600.0):
+    if interval_sec is not None and not (0.001 <= interval_sec <= 3600.0):
         raise VidprismError(
-            f"--interval must be between 0.1 and 3600 seconds, got {interval_sec}.",
+            f"--interval must be between 0.001 and 3600 seconds, got {interval_sec}.",
             code=ErrorCode.INVALID_ARGUMENT,
             component="frames",
             exit_code=ExitCode.USAGE,
         )
-    if fps is not None and not (0.001 <= fps <= 10.0):
+    if fps is not None and not (0.001 <= fps <= 240.0):
         raise VidprismError(
-            f"--fps must be between 0.001 and 10.0, got {fps}.",
+            f"--fps must be between 0.001 and 240.0, got {fps}.",
             code=ErrorCode.INVALID_ARGUMENT,
             component="frames",
             exit_code=ExitCode.USAGE,
@@ -580,6 +790,134 @@ def run_frames(
     touch_cache_meta(cache_dir, target.source)
 
     warnings: list[str] = list(target.warnings)
+
+    # Mode C: Exact 0-indexed native frame extraction (`--frame`) with per-index contract caching.
+    if frame_indices:
+        ext = img_format
+        idx_cached_entries: list[dict[str, Any] | None] = []
+        for f_idx in frame_indices:
+            idx_params: dict[str, Any] = {"frame_index": f_idx, "img_format": ext}
+            idx_entry = (
+                None
+                if no_cache
+                else lookup_artifact_cache(
+                    output_dir,
+                    canonical_id=target.source.canonical_id,
+                    command="frames_index",
+                    params=idx_params,
+                )
+            )
+            idx_cached_entries.append(idx_entry)
+
+        if not no_cache and all(e is not None for e in idx_cached_entries):
+            cached_idx_frames: list[dict[str, Any]] = []
+            for idx_entry in idx_cached_entries:
+                assert idx_entry is not None
+                f_path = output_dir / idx_entry["files"][0]
+                frame_meta = dict(idx_entry["payload"]["frame"])
+                frame_meta["path"] = str(f_path)
+                cached_idx_frames.append(frame_meta)
+            return build_envelope(
+                "frames",
+                status="ok",
+                source=target.source,
+                payload={"mode": "single_frame", "frames": cached_idx_frames, "cached": True},
+                warnings=warnings,
+            )
+
+        resolved_tools.require_ffmpeg("frames", "Exact frame-index extraction (--frame)")
+        src_path, _ = _acquire_video_for_frames(
+            target,
+            cache_dir=cache_dir,
+            cookies=cookies,
+            tools=resolved_tools,
+            clip_range=None,
+            no_cache=no_cache,
+            verbose=verbose,
+        )
+        src_probe = probe_media(src_path, tools=resolved_tools)
+        missing_indices = sorted(
+            {
+                f_idx
+                for f_idx, entry in zip(frame_indices, idx_cached_entries, strict=True)
+                if entry is None
+            }
+        )
+
+        newly_extracted: dict[int, dict[str, Any]] = {}
+        if missing_indices:
+            with tempfile.TemporaryDirectory(prefix="vidprism_fidx_") as tmp_dir_str:
+                tmp_dir = Path(tmp_dir_str)
+                raw_map = _extract_frames_by_index(
+                    src_path,
+                    missing_indices,
+                    tmp_dir,
+                    tools=resolved_tools,
+                    tile_width=None,
+                    img_format=ext,
+                    quality_level=2,
+                )
+                not_found = [idx for idx in missing_indices if idx not in raw_map]
+                if not_found:
+                    raise VidprismError(
+                        f"Requested frame index {not_found[0]} exceeds video frame count.",
+                        code=ErrorCode.INVALID_ARGUMENT,
+                        component="frames",
+                        exit_code=ExitCode.USAGE,
+                    )
+                for f_idx in missing_indices:
+                    tmp_img, pts_sec = raw_map[f_idx]
+                    idx_params = {"frame_index": f_idx, "img_format": ext}
+                    idx_key = build_artifact_cache_key(
+                        target.source.canonical_id, "frames_index", idx_params
+                    )
+                    out_path = allocate_artifact_path(
+                        output_dir,
+                        f"frame_f{f_idx:06d}.{ext}",
+                        canonical_id=target.source.canonical_id,
+                        cache_key=idx_key,
+                    )
+                    shutil.copy2(tmp_img, out_path)
+                    if pts_sec is None:
+                        pts_sec = (f_idx / src_probe.fps) if (src_probe.fps and src_probe.fps > 0) else 0.0
+                    with Image.open(out_path) as im:
+                        w, h = im.size
+                    idx_frame_item: dict[str, Any] = {
+                        "frame_index": f_idx,
+                        "time_sec": round(pts_sec, 6),
+                        "time_hms": format_hms_ms(pts_sec),
+                        "path": str(out_path),
+                        "width": w,
+                        "height": h,
+                        "size_mb": round(out_path.stat().st_size / (1024 * 1024), 3),
+                    }
+                    store_artifact_cache(
+                        output_dir,
+                        canonical_id=target.source.canonical_id,
+                        command="frames_index",
+                        params=idx_params,
+                        files=[out_path],
+                        payload={"frame": idx_frame_item},
+                    )
+                    newly_extracted[f_idx] = idx_frame_item
+
+        ordered_frames: list[dict[str, Any]] = []
+        for f_idx, idx_entry in zip(frame_indices, idx_cached_entries, strict=True):
+            if idx_entry is not None:
+                f_path = output_dir / idx_entry["files"][0]
+                frame_meta = dict(idx_entry["payload"]["frame"])
+                frame_meta["path"] = str(f_path)
+                ordered_frames.append(frame_meta)
+            else:
+                ordered_frames.append(dict(newly_extracted[f_idx]))
+
+        return build_envelope(
+            "frames",
+            status="ok",
+            source=target.source,
+            payload={"mode": "single_frame", "frames": ordered_frames, "cached": False},
+            warnings=warnings,
+        )
 
     # Mode B: High-res single-frame extraction (`--at`) with per-timestamp contract caching.
     if at_timestamps:
@@ -732,14 +1070,22 @@ def run_frames(
         "max_sheets": max_sheets,
         "tile_width": eff_tile_width,
         "img_format": img_format,
-        "clip": c_tag,
     }
-    if interval_us is not None:
+    if frame_range is not None:
+        sheet_params["mode"] = "frame_range"
+        sheet_params["start_frame"] = frame_range.start_frame
+        sheet_params["end_frame"] = frame_range.end_frame
+        preferred_prefix = (
+            f"sheet_{cols}x{rows}_ms{max_sheets}_f{frame_range.start_frame}-{frame_range.end_frame}_w{eff_tile_width}"
+        )
+    elif interval_us is not None:
+        sheet_params["clip"] = c_tag
         sheet_params["mode"] = "fixed"
         sheet_params["interval_us"] = interval_us
         iv_tag = f"{interval_us // 1000}ms" if interval_us % 1000 == 0 else f"{interval_us}us"
         preferred_prefix = f"sheet_{cols}x{rows}_ms{max_sheets}_iv{iv_tag}_w{eff_tile_width}_{c_tag}"
     else:
+        sheet_params["clip"] = c_tag
         sheet_params["mode"] = "scene"
         sheet_params["density"] = density
         sheet_params["scene_threshold"] = scene_threshold
@@ -816,60 +1162,115 @@ def run_frames(
     scene_ts: list[float] = []
     sampling_warnings: list[str] = []
     effective_interval: float | None = None
-    strategy: Literal["scene_hybrid", "uniform_fallback", "fixed_interval"]
-    if fixed_interval is not None:
-        selected_frames, effective_interval, was_capped, requested_count = select_fixed_interval_timestamps(
-            span_start,
-            span_end,
-            fixed_interval,
-            max_total_frames,
-            display_offset=display_offset,
-        )
-        strategy = "fixed_interval"
-        if was_capped:
-            sampling_warnings.append(
-                f"Requested fixed sampling (~{requested_count} frames at {fixed_interval:.2f}s interval) "
-                f"exceeded grid capacity ({max_total_frames} frames for {cols}x{rows} x {max_sheets} sheets); "
-                f"capped to {len(selected_frames)} evenly spaced frames ({effective_interval:.2f}s effective interval). "
-                "Increase --max-sheets / --grid or narrow with --start/--end for full density."
-            )
-    else:
-        desired_frames = compute_desired_frame_count(span_sec, cols, rows, max_sheets, density=density)
-        scene_ts = detect_scene_changes(
-            src_path,
-            tools=resolved_tools,
-            threshold=scene_threshold,
-            span_start=span_start,
-            span_end=span_end,
-            density=density,
-        )
-        selected_frames, strategy = select_hybrid_timestamps(
-            span_start,
-            span_end,
-            scene_ts,
-            desired_frames,
-            settle_sec=scene_settle,
-            display_offset=display_offset,
-        )
+    selected_frames: list[SelectedFrame] = []
+    strategy: Literal["scene_hybrid", "uniform_fallback", "fixed_interval", "frame_range"]
 
     sheets_out: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="vidprism_tiles_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         extracted_pairs: list[tuple[SelectedFrame, Path]] = []
-        for idx, frame in enumerate(selected_frames):
-            tile_path = tmp_dir / f"tile_{idx:04d}.jpg"
-            ok = _extract_single_frame_file(
+
+        if frame_range is not None:
+            strategy = "frame_range"
+            chosen_indices, was_capped, requested_count = select_frame_range_indices(
+                frame_range.start_frame,
+                frame_range.end_frame,
+                max_total_frames,
+            )
+            if was_capped:
+                sampling_warnings.append(
+                    f"Requested frame range {frame_range.start_frame}:{frame_range.end_frame} "
+                    f"({requested_count} frames) exceeded grid capacity ({max_total_frames} frames for "
+                    f"{cols}x{rows} x {max_sheets} sheets); sampled {len(chosen_indices)} evenly spaced frames. "
+                    "Increase --max-sheets / --grid or narrow --frame-range for every frame."
+                )
+            raw_map = _extract_frames_by_index(
                 src_path,
-                frame.file_seek_sec,
-                tile_path,
+                chosen_indices,
+                tmp_dir,
                 tools=resolved_tools,
                 tile_width=eff_tile_width,
                 img_format="jpg",
                 quality_level=3,
             )
-            if ok:
-                extracted_pairs.append((frame, tile_path))
+            if not raw_map:
+                raise VidprismError(
+                    f"Requested --frame-range {frame_range.start_frame}:{frame_range.end_frame} "
+                    "produced no frames (start frame exceeds video length).",
+                    code=ErrorCode.INVALID_ARGUMENT,
+                    component="frames",
+                    exit_code=ExitCode.USAGE,
+                )
+            for f_idx in chosen_indices:
+                if f_idx not in raw_map:
+                    continue
+                tile_path, pts_sec = raw_map[f_idx]
+                if pts_sec is None:
+                    pts_sec = (f_idx / src_probe.fps) if (src_probe.fps and src_probe.fps > 0) else 0.0
+                sf = SelectedFrame(
+                    time_sec=round(pts_sec, 6),
+                    source="frame",
+                    seek_sec=round(pts_sec, 6),
+                    frame_index=f_idx,
+                )
+                selected_frames.append(sf)
+                extracted_pairs.append((sf, tile_path))
+            if len(selected_frames) < len(chosen_indices):
+                last_idx = selected_frames[-1].frame_index
+                sampling_warnings.append(
+                    f"Requested --frame-range {frame_range.start_frame}:{frame_range.end_frame} "
+                    f"exceeded video length; stopped at frame {last_idx}."
+                )
+        else:
+            if fixed_interval is not None:
+                selected_frames, effective_interval, was_capped, requested_count = select_fixed_interval_timestamps(
+                    span_start,
+                    span_end,
+                    fixed_interval,
+                    max_total_frames,
+                    display_offset=display_offset,
+                )
+                strategy = "fixed_interval"
+                if was_capped:
+                    sampling_warnings.append(
+                        f"Requested fixed sampling (~{requested_count} frames at {fixed_interval:.3g}s interval) "
+                        f"exceeded grid capacity ({max_total_frames} frames for {cols}x{rows} x {max_sheets} sheets); "
+                        f"capped to {len(selected_frames)} evenly spaced frames ({effective_interval:.3g}s effective interval). "
+                        "Increase --max-sheets / --grid or narrow with --start/--end for full density."
+                    )
+            else:
+                desired_frames = compute_desired_frame_count(span_sec, cols, rows, max_sheets, density=density)
+                scene_ts = detect_scene_changes(
+                    src_path,
+                    tools=resolved_tools,
+                    threshold=scene_threshold,
+                    span_start=span_start,
+                    span_end=span_end,
+                    density=density,
+                )
+                selected_frames, strategy = select_hybrid_timestamps(
+                    span_start,
+                    span_end,
+                    scene_ts,
+                    desired_frames,
+                    settle_sec=scene_settle,
+                    display_offset=display_offset,
+                )
+
+            for idx, frame in enumerate(selected_frames):
+                tile_path = tmp_dir / f"tile_{idx:04d}.jpg"
+                ok = _extract_single_frame_file(
+                    src_path,
+                    frame.file_seek_sec,
+                    tile_path,
+                    tools=resolved_tools,
+                    tile_width=eff_tile_width,
+                    img_format="jpg",
+                    quality_level=3,
+                )
+                if ok:
+                    extracted_pairs.append((frame, tile_path))
 
         if not extracted_pairs:
             raise VidprismError(
@@ -910,16 +1311,22 @@ def run_frames(
 
     sampling_payload: dict[str, Any] = {
         "strategy": strategy,
-        "density": "fixed" if fixed_interval is not None else density,
-        "scene_threshold": None if fixed_interval is not None else scene_threshold,
-        "scene_settle_sec": 0.0 if fixed_interval is not None else scene_settle,
+        "density": "frame_range" if frame_range is not None else ("fixed" if fixed_interval is not None else density),
+        "scene_threshold": None if (fixed_interval is not None or frame_range is not None) else scene_threshold,
+        "scene_settle_sec": 0.0 if (fixed_interval is not None or frame_range is not None) else scene_settle,
         "scene_candidates_found": len(scene_ts),
         "frames_selected": len(selected_frames),
         "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
     }
+    if frame_range is not None:
+        sampling_payload["frame_range"] = frame_range.to_dict()
     if fixed_interval is not None and effective_interval is not None:
-        sampling_payload["interval_sec"] = round(fixed_interval, 3)
-        sampling_payload["effective_interval_sec"] = round(effective_interval, 3)
+        sampling_payload["interval_sec"] = (
+            round(fixed_interval, 6) if fixed_interval < 0.1 else round(fixed_interval, 3)
+        )
+        sampling_payload["effective_interval_sec"] = (
+            round(effective_interval, 6) if effective_interval < 0.1 else round(effective_interval, 3)
+        )
 
     payload: dict[str, Any] = {
         "mode": "contact_sheet",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import wave
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,52 @@ def test_listen_clip_mp3_stereo(sample_multiscene_mp4: Path) -> None:
     assert art["channels"] == 2
     assert art["duration_sec"] == pytest.approx(5.0, abs=0.7)
     assert art["clip_range"]["label"] == "00:02-00:07"
+
+
+def test_listen_wav_default_16k_and_custom_sample_rate(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+    res1 = run_listen(spec, cookies=CookieConfig(), audio_format="wav", mono=True)
+    assert res1["status"] == "ok"
+    art1 = res1["artifact"]
+    wav_path = Path(art1["path"])
+    assert wav_path.is_file()
+    assert wav_path.suffix == ".wav"
+    assert art1["format"] == "wav"
+    assert art1["bitrate"] is None
+    assert art1["sample_rate"] == 16000
+    assert art1["channels"] == 1
+    assert art1["cached"] is False
+    with wave.open(str(wav_path), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == 16000
+        assert wf.getsampwidth() == 2
+        assert wf.getnframes() > 0
+
+    # Cache hit on repeat
+    res2 = run_listen(spec, cookies=CookieConfig(), audio_format="wav", mono=True)
+    assert res2["artifact"]["cached"] is True
+    assert res2["artifact"]["path"] == art1["path"]
+
+    # Custom sample rate stereo WAV uses distinct cache file
+    res3 = run_listen(
+        spec,
+        cookies=CookieConfig(),
+        audio_format="wav",
+        sample_rate=22050,
+        mono=False,
+        clip_range=ClipRange(start_sec=1.0, end_sec=4.0),
+    )
+    art3 = res3["artifact"]
+    assert art3["sample_rate"] == 22050
+    assert art3["path"] != art1["path"]
+    with wave.open(art3["path"], "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getframerate() == 22050
+
+    # Out-of-range sample rate raises structured INVALID_ARGUMENT
+    with pytest.raises(VidprismError) as exc_info:
+        run_listen(spec, cookies=CookieConfig(), audio_format="wav", sample_rate=4000)
+    assert exc_info.value.code == ErrorCode.INVALID_ARGUMENT
 
 
 def test_listen_missing_ffmpeg_raises_structured_error(sample_multiscene_mp4: Path) -> None:

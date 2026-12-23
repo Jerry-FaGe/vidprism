@@ -36,7 +36,7 @@ def test_cli_full_local_workflow_and_clean(sample_multiscene_mp4: Path, tmp_path
     assert Path(watch_data["artifact"]["path"]).is_file()
     assert watch_data["artifact"]["size_mb"] <= 1.0
 
-    # 3. listen
+    # 3. listen (m4a + wav 16kHz)
     r_listen = runner.invoke(
         cli,
         ["listen", str(sample_multiscene_mp4), "--bitrate", "48k", "--start", "0", "--end", "5", "--json"],
@@ -44,6 +44,16 @@ def test_cli_full_local_workflow_and_clean(sample_multiscene_mp4: Path, tmp_path
     assert r_listen.exit_code == 0
     listen_data = json.loads(r_listen.output)
     assert Path(listen_data["artifact"]["path"]).is_file()
+
+    r_wav = runner.invoke(
+        cli,
+        ["listen", str(sample_multiscene_mp4), "--format", "wav", "--sample-rate", "16000", "--start", "0", "--end", "3", "--json"],
+    )
+    assert r_wav.exit_code == 0
+    wav_data = json.loads(r_wav.output)
+    assert wav_data["artifact"]["format"] == "wav"
+    assert wav_data["artifact"]["sample_rate"] == 16000
+    assert Path(wav_data["artifact"]["path"]).is_file()
 
     # 4. frames (flexible grid 4x2 + explicit --out)
     out_dir = tmp_path / "custom_out"

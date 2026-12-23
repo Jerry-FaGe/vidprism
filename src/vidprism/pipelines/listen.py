@@ -13,8 +13,10 @@ from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
 from ..output import format_hms
 from ..providers.ytdlp import download_remote_media
 
-AudioFormat = Literal["m4a", "mp3"]
+AudioFormat = Literal["m4a", "mp3", "wav"]
 _BITRATE_RE = re.compile(r"^(\d+)[kK]$")
+_MIN_SAMPLE_RATE = 8000
+_MAX_SAMPLE_RATE = 48000
 
 
 def _parse_bitrate_kbps(bitrate: str) -> tuple[str, int]:
@@ -53,14 +55,22 @@ def run_listen(
     out_dir: Path | None = None,
     bitrate: str = "64k",
     audio_format: AudioFormat = "m4a",
+    sample_rate: int | None = None,
     mono: bool = True,
     max_mb: float = 40.0,
     clip_range: ClipRange | None = None,
     no_cache: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """Execute Shelf 2 (`listen`): export a compact mono/stereo audio file."""
+    """Execute Shelf 2 (`listen`): export a compact mono/stereo audio file (or PCM WAV for ASR/DSP)."""
     norm_bitrate, kbps = _parse_bitrate_kbps(bitrate)
+    if sample_rate is not None and not (_MIN_SAMPLE_RATE <= sample_rate <= _MAX_SAMPLE_RATE):
+        raise VidprismError(
+            f"--sample-rate must be between {_MIN_SAMPLE_RATE} and {_MAX_SAMPLE_RATE} Hz, got {sample_rate}.",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="listen",
+            exit_code=ExitCode.USAGE,
+        )
     if clip_range is not None and clip_range.end_sec is not None and clip_range.end_sec <= clip_range.start_sec:
         raise VidprismError(
             "Clip end time must be greater than start time.",
@@ -78,7 +88,19 @@ def run_listen(
     channels = 1 if mono else 2
     ch_tag = "mono" if mono else "stereo"
     c_tag = _clip_tag(clip_range)
-    out_path = output_dir / f"listen_{norm_bitrate}_{ch_tag}_{c_tag}.{audio_format}"
+    if sample_rate is not None:
+        effective_sr = sample_rate
+    elif audio_format == "wav":
+        effective_sr = 16000
+    else:
+        effective_sr = 24000 if (mono and kbps <= 64) else 44100
+
+    reported_bitrate: str | None = None if audio_format == "wav" else norm_bitrate
+    if audio_format == "wav":
+        out_path = output_dir / f"listen_pcm16_sr{effective_sr}_{ch_tag}_{c_tag}.wav"
+    else:
+        sr_tag = f"_sr{effective_sr}" if sample_rate is not None else ""
+        out_path = output_dir / f"listen_{norm_bitrate}{sr_tag}_{ch_tag}_{c_tag}.{audio_format}"
 
     # 1. Cache hit check.
     if not no_cache and out_path.is_file() and out_path.stat().st_size > 0:
@@ -95,7 +117,8 @@ def run_listen(
                     "duration_sec": probe.duration_sec,
                     "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
                     "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
-                    "bitrate": norm_bitrate,
+                    "bitrate": reported_bitrate,
+                    "sample_rate": effective_sr,
                     "channels": channels,
                     "cached": True,
                 }
@@ -135,6 +158,7 @@ def run_listen(
                 tools=resolved_tools,
                 merge_output_format=None,
                 clip_range=clip_range,
+                part=target.source.part,
                 verbose=verbose,
             )
 
@@ -148,12 +172,13 @@ def run_listen(
         span = max(0.1, clip_range.end_sec - clip_range.start_sec)
         args.extend(["-t", f"{span:.3f}"])
 
-    sample_rate = "24000" if (mono and kbps <= 64) else "44100"
-    args.extend(["-vn", "-ac", str(channels), "-ar", sample_rate])
+    args.extend(["-vn", "-ac", str(channels), "-ar", str(effective_sr)])
     if audio_format == "m4a":
         args.extend(["-c:a", "aac", "-b:a", norm_bitrate, "-movflags", "+faststart"])
-    else:
+    elif audio_format == "mp3":
         args.extend(["-c:a", "libmp3lame", "-b:a", norm_bitrate])
+    else:
+        args.extend(["-c:a", "pcm_s16le"])
     args.append(str(tmp_path))
 
     run_ffmpeg(args, resolved_tools, command="listen", reason="audio track encoding", timeout=600.0)
@@ -178,7 +203,8 @@ def run_listen(
                 "duration_sec": probe.duration_sec,
                 "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
                 "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
-                "bitrate": norm_bitrate,
+                "bitrate": reported_bitrate,
+                "sample_rate": effective_sr,
                 "channels": channels,
                 "cached": False,
             }

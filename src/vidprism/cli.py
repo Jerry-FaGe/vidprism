@@ -276,8 +276,9 @@ def watch_cmd(
 
 @cli.command("listen")
 @click.argument("target", type=str)
-@click.option("--bitrate", type=str, default="64k", show_default=True, help="Target audio bitrate (e.g. 32k, 48k, 64k, 96k).")
-@click.option("--format", "audio_format", type=click.Choice(["m4a", "mp3"], case_sensitive=False), default="m4a", show_default=True, help="Output audio container format.")
+@click.option("--bitrate", type=str, default="64k", show_default=True, help="Target audio bitrate for compressed formats (e.g. 32k, 48k, 64k, 96k).")
+@click.option("--format", "audio_format", type=click.Choice(["m4a", "mp3", "wav"], case_sensitive=False), default="m4a", show_default=True, help="Output audio container format (wav emits 16-bit PCM, ideal for ASR/signal tools).")
+@click.option("--sample-rate", type=int, default=None, help="Output sample rate in Hz (8000-48000; wav defaults to 16000).")
 @click.option("--mono/--stereo", default=True, show_default=True, help="Channel layout (mono default for compact speech).")
 @click.option("--max-mb", type=float, default=40.0, show_default=True, help="Soft size ceiling in MB (warns if exceeded).")
 @click.option("--start", type=str, default=None, help="Clip start time (seconds, MM:SS, or HH:MM:SS).")
@@ -289,6 +290,7 @@ def listen_cmd(
     target: str,
     bitrate: str,
     audio_format: str,
+    sample_rate: int | None,
     mono: bool,
     max_mb: float,
     start: str | None,
@@ -308,13 +310,14 @@ def listen_cmd(
     cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     clip_range = _build_clip_range(start, end)
-    fmt_choice = cast(AudioFormat, cast(Literal["m4a", "mp3"], audio_format.lower()))
+    fmt_choice = cast(AudioFormat, cast(Literal["m4a", "mp3", "wav"], audio_format.lower()))
     return run_listen(
         target_spec,
         cookies=cookie_cfg,
         out_dir=out_dir,
         bitrate=bitrate,
         audio_format=fmt_choice,
+        sample_rate=sample_rate,
         mono=mono,
         max_mb=max_mb,
         clip_range=clip_range,

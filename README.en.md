@@ -90,12 +90,14 @@ vidprism info ./local_cut.mp4
 vidprism watch BV1SvUTzGEzD --max-mb 80
 vidprism watch <long_url> --start 05:00 --end 09:30
 
-# 2. Lightweight audio channel (~4.8 MB per 10 min at 64k mono)
+# 2. Lightweight audio channel (~4.8 MB/10 min at 64k mono, or 16 kHz PCM wav for ASR/DSP)
 vidprism listen <target> --bitrate 64k --start 00:00 --end 10:00
+vidprism listen <target> --format wav --sample-rate 16000
 
-# 3. Visual contact sheets (any COLS×ROWS grid up to 10x10, +0.85s settle offset) + native-res frame zoom
+# 3. Visual contact sheets (any COLS×ROWS up to 10x10; --density dense or fixed --fps/--interval) + native-res zoom
 vidprism frames BV1SvUTzGEzD --grid 3x3 --max-sheets 4
-vidprism frames BV1SvUTzGEzD --grid 4x3 --start 01:00 --end 03:30
+vidprism frames BV1SvUTzGEzD --grid 4x3 --density dense --max-sheets 6
+vidprism frames BV1SvUTzGEzD --grid 4x4 --fps 1 --max-sheets 8 --start 00:00 --end 02:00
 vidprism frames BV1SvUTzGEzD --at 01:42 --at 02:36
 
 # 4. Cache management

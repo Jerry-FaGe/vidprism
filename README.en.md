@@ -94,11 +94,13 @@ vidprism watch <long_url> --start 05:00 --end 09:30
 vidprism listen <target> --bitrate 64k --start 00:00 --end 10:00
 vidprism listen <target> --format wav --sample-rate 16000
 
-# 3. Visual contact sheets (any COLS×ROWS up to 10x10; --density dense or fixed --fps/--interval) + native-res zoom
+# 3. Visual contact sheets (any COLS×ROWS up to 10x10; --density dense, high-fps --fps/--interval, --frame-range, auto ms/frame labels) + native-res zoom
 vidprism frames BV1SvUTzGEzD --grid 3x3 --max-sheets 4
 vidprism frames BV1SvUTzGEzD --grid 4x3 --density dense --max-sheets 6
 vidprism frames BV1SvUTzGEzD --grid 4x4 --fps 1 --max-sheets 8 --start 00:00 --end 02:00
-vidprism frames BV1SvUTzGEzD --at 01:42 --at 02:36
+vidprism frames ./cut_60fps.mp4 --frame-range 383:390 --grid 4x2
+vidprism frames BV1SvUTzGEzD --at 01:42,02:36
+vidprism frames ./cut_60fps.mp4 --frame 385,386,387 --format png
 
 # 4. Cache management
 vidprism clean --dry-run

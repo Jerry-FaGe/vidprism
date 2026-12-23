@@ -94,11 +94,13 @@ vidprism watch <长视频链接> --start 05:00 --end 09:30
 vidprism listen <target> --bitrate 64k --start 00:00 --end 10:00
 vidprism listen <target> --format wav --sample-rate 16000
 
-# 第 3 档：场景切换拼图（任意 COLS×ROWS 矩阵，支持 --density dense 与固定步长 --fps/--interval）+ 单帧原画放大
+# 第 3 档：接触表拼图（任意 COLS×ROWS 矩阵，支持 --density dense、高频 --fps/--interval、帧区间 --frame-range，短片自动毫秒/帧号标注）+ 原画单帧
 vidprism frames BV1SvUTzGEzD --grid 3x3 --max-sheets 4
 vidprism frames BV1SvUTzGEzD --grid 4x3 --density dense --max-sheets 6
 vidprism frames BV1SvUTzGEzD --grid 4x4 --fps 1 --max-sheets 8 --start 00:00 --end 02:00
-vidprism frames BV1SvUTzGEzD --at 01:42 --at 02:36
+vidprism frames ./cut_60fps.mp4 --frame-range 383:390 --grid 4x2
+vidprism frames BV1SvUTzGEzD --at 01:42,02:36
+vidprism frames ./cut_60fps.mp4 --frame 385,386,387 --format png
 
 # 缓存检查与清理
 vidprism clean --dry-run

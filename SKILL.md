@@ -22,7 +22,7 @@ Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.
 - `info` (Shelf 0): metadata, chapters, stream estimates, subtitles, Bilibili danmaku high-energy peaks & hot/pinned comments, budget hints.
 - `watch` (Shelf 1): size-capped playable `.mp4` (`--max-mb 80`, `--start`/`--end` slicing, 20-min guardrail).
 - `listen` (Shelf 2): lightweight mono audio (`.m4a`/`.mp3` ~4.8 MB/10 min, or 16 kHz PCM `.wav` for ASR/DSP).
-- `frames` (Shelf 3): scene-change contact sheets (`--grid COLS×ROWS`, `--density dense`, or fixed `--fps`/`--interval`) + `--at` native-res zoom.
+- `frames` (Shelf 3): scene-change/fixed-fps/frame-range contact sheets (`--grid`, `--density dense`, `--fps`, `--frame-range`) + `--at` / `--frame` native-res zoom.
 
 ## 1. Host Capability Self-Check (Do This First)
 
@@ -56,7 +56,7 @@ Refract any video (URL, Bilibili `BV`/`av`/`b23.tv`, YouTube, or local `.mp4`/`.
    - **Visual-Heavy / Animation / MV / Gameplay / Desktop Film / Video Review (no soft subtitles, e.g. `BV1SvUTzGEzD`)**:
      - Profile A (≤ 15–20 min) → `vidprism watch <target> --max-mb 80`, then read the output `.mp4` directly to experience visuals, editing, music, and SFX together.
      - Profile A (> 20 min) → Use `chapters` + `high_energy_peaks` (and optionally `vidprism frames <target>`) to pinpoint key segments, then `vidprism watch <target> --start MM:SS --end MM:SS`.
-     - Profile C → `vidprism frames <target> --grid 3x3` (add `--density dense` for fast-cut MVs/kinetic typography, or `--fps 1` / `--interval 2` with larger `--grid`/`--max-sheets` for exhaustive per-second scans), then `vidprism frames <target> --at 01:42,02:36` to zoom into tiny text or hard subtitles.
+     - Profile C → `vidprism frames <target> --grid 3x3` (add `--density dense` for fast-cut MVs/kinetic typography, `--fps 1..240` / `--interval` for dense scans, or `--frame-range 383:390` for frame-exact motion review), then `--at 01:42,02:36` or `--frame 385,386` to inspect native-res stills.
    - **Local video review (`./cut.mp4`)**: Same workflow works completely offline.
 
 ## 3. Command Quick Reference
@@ -76,11 +76,13 @@ vidprism watch <long_url> --start 05:00 --end 09:30
 vidprism listen <target> --bitrate 64k --start 00:00 --end 10:00
 vidprism listen <target> --format wav --sample-rate 16000
 
-# Shelf 3: Contact sheets (any COLS×ROWS up to 10x10; density presets or fixed fps/interval) + native-res zoom
+# Shelf 3: Contact sheets (any COLS×ROWS up to 10x10; auto millisecond/frame labels) + native-res zoom
 vidprism frames <target> --grid 3x3 --max-sheets 4
 vidprism frames <target> --grid 4x3 --density dense --max-sheets 6
 vidprism frames <target> --grid 4x4 --fps 1 --max-sheets 8 --start 00:00 --end 02:00
-vidprism frames <target> --at 01:42 --at 02:36
+vidprism frames <target> --frame-range 383:390 --grid 4x2
+vidprism frames <target> --at 01:42,02:36
+vidprism frames <target> --frame 385,386,387 --format png
 
 # Optional Bilibili login & credential management (for chat agents, use two-step --no-wait + --poll)
 vidprism auth status

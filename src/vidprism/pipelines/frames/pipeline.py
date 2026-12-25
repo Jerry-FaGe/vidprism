@@ -569,6 +569,41 @@ def _run_at_timestamp_mode(
     )
 
 
+def _resolve_sheet_time_window(
+    clip_range: ClipRange | None,
+    *,
+    total_dur: float,
+    range_already_applied: bool,
+) -> tuple[float, float, float, bool]:
+    """Resolve `(span_start, span_end, display_offset, at_video_end)` for contact-sheet sampling."""
+    if clip_range is not None and not range_already_applied:
+        if total_dur > 0.0 and clip_range.start_sec >= total_dur:
+            raise VidprismError(
+                f"Requested clip start ({format_hms_ms(clip_range.start_sec)}) is at or beyond video duration ({format_hms_ms(total_dur)}).",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
+        span_start = clip_range.start_sec
+        span_end = (
+            min(clip_range.end_sec, total_dur)
+            if (clip_range.end_sec is not None and total_dur > 0.0)
+            else (clip_range.end_sec if clip_range.end_sec is not None else total_dur)
+        )
+        if span_end <= span_start:
+            raise VidprismError(
+                f"Requested clip range ({format_hms_ms(span_start)}-{format_hms_ms(span_end)}) is empty after clamping to video duration ({format_hms_ms(total_dur)}).",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
+        at_video_end = clip_range.end_sec is None or total_dur <= 0.0 or span_end >= (total_dur - 0.05)
+        return span_start, span_end, 0.0, at_video_end
+
+    display_offset = clip_range.start_sec if (clip_range is not None and range_already_applied) else 0.0
+    return 0.0, total_dur, display_offset, True
+
+
 def _run_contact_sheet_mode(
     target: TargetSpec,
     *,
@@ -664,33 +699,11 @@ def _run_contact_sheet_mode(
     )
     src_probe = probe_media(src_path, tools=tools)
     total_dur = src_probe.duration_sec or 0.0
-
-    if clip_range is not None and not range_already_applied:
-        if total_dur > 0.0 and clip_range.start_sec >= total_dur:
-            raise VidprismError(
-                f"Requested clip start ({format_hms_ms(clip_range.start_sec)}) is at or beyond video duration ({format_hms_ms(total_dur)}).",
-                code=ErrorCode.INVALID_ARGUMENT,
-                component="frames",
-                exit_code=ExitCode.USAGE,
-            )
-        span_start = clip_range.start_sec
-        span_end = (
-            min(clip_range.end_sec, total_dur)
-            if (clip_range.end_sec is not None and total_dur > 0.0)
-            else (clip_range.end_sec if clip_range.end_sec is not None else total_dur)
-        )
-        if span_end <= span_start:
-            raise VidprismError(
-                f"Requested clip range ({format_hms_ms(span_start)}-{format_hms_ms(span_end)}) is empty after clamping to video duration ({format_hms_ms(total_dur)}).",
-                code=ErrorCode.INVALID_ARGUMENT,
-                component="frames",
-                exit_code=ExitCode.USAGE,
-            )
-        display_offset = 0.0
-    else:
-        span_start = 0.0
-        span_end = total_dur
-        display_offset = clip_range.start_sec if (clip_range is not None and range_already_applied) else 0.0
+    span_start, span_end, display_offset, at_video_end = _resolve_sheet_time_window(
+        clip_range,
+        total_dur=total_dur,
+        range_already_applied=range_already_applied,
+    )
 
     span_sec = max(0.0, span_end - span_start)
     cells_per_sheet = cols * rows
@@ -787,6 +800,7 @@ def _run_contact_sheet_mode(
                     fixed_interval,
                     max_total_frames,
                     display_offset=display_offset,
+                    at_video_end=at_video_end,
                 )
                 strategy = "fixed_interval"
                 if was_capped:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+import wave
 from pathlib import Path
 from typing import Any, Literal
 
@@ -201,6 +202,16 @@ def run_listen(
                 verbose=verbose,
             )
 
+    if clip_range is not None and not range_already_applied and clip_range.start_sec > 0.0:
+        source_duration = probe_media(src_path, tools=resolved_tools).duration_sec
+        if source_duration is not None and clip_range.start_sec >= source_duration:
+            raise VidprismError(
+                f"Clip start ({format_hms(clip_range.start_sec)}) is at or beyond source duration ({format_hms(source_duration)}).",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="listen",
+                exit_code=ExitCode.USAGE,
+            )
+
     # 3. Transcode via ffmpeg into isolated staging dir, then publish atomically under lock.
     with tempfile.TemporaryDirectory(prefix="vidprism_listen_") as tmp_dir_str:
         staged_path = Path(tmp_dir_str) / f"staged.{audio_format}"
@@ -223,9 +234,24 @@ def run_listen(
 
         run_ffmpeg(args, resolved_tools, command="listen", reason="audio track encoding", timeout=600.0)
 
+        probe = probe_media(staged_path, tools=resolved_tools)
+        has_audio = not probe.probed or probe.has_audio
+        if audio_format == "wav":
+            try:
+                with wave.open(str(staged_path), "rb") as wav_file:
+                    has_audio = wav_file.getnframes() > 0
+            except (EOFError, wave.Error):
+                has_audio = False
+        if not has_audio:
+            raise VidprismError(
+                "The requested clip produced no audio frames.",
+                code=ErrorCode.TRANSCODE_FAILED,
+                component="listen",
+                exit_code=ExitCode.RUNTIME_ERROR,
+            )
+
         def _build_audio_payload(final_paths: list[Path]) -> dict[str, Any]:
             final_file = final_paths[0]
-            probe = probe_media(final_file, tools=resolved_tools)
             return {
                 "artifact": {
                     "path": str(final_file),

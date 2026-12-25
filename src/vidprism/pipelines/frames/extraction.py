@@ -235,40 +235,56 @@ def extract_frames_by_timestamps_dense(
     vf = ",".join(vf_parts)
 
     pattern = dest_dir / f"dense_%05d.{img_format}"
-    args: list[str] = ["-y"]
-    if lo > 1.5:
-        seek_base = max(0.0, lo - 1.0)
-        args.extend(["-ss", f"{seek_base:.6f}", "-copyts", "-i", str(src_path)])
-    else:
-        args.extend(["-i", str(src_path)])
-    args.extend(["-to", f"{(hi + 0.5):.6f}"])
 
-    args.extend(
-        [
-            "-an",
-            "-vf",
-            vf,
-            "-fps_mode",
-            "passthrough",
-            "-start_number",
-            "1",
-        ]
-    )
-    if img_format == "jpg":
-        args.extend(["-q:v", str(quality_level)])
-    args.append(str(pattern))
+    def _decode_window(seek_base: float) -> str:
+        for stale in dest_dir.glob(f"dense_*.{img_format}"):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+        args: list[str] = ["-y"]
+        if seek_base > 0.0:
+            # Keep playback-relative timestamps even when the container starts at a non-zero PTS.
+            args.extend(["-ss", f"{seek_base:.6f}", "-copyts", "-start_at_zero"])
+        # Limit input duration before select so decoding stops promptly after `hi`.
+        args.extend(["-t", f"{max(0.1, hi + 0.5 - seek_base):.6f}", "-i", str(src_path)])
+        args.extend(
+            [
+                "-an",
+                "-vf",
+                vf,
+                "-fps_mode",
+                "passthrough",
+                "-start_number",
+                "1",
+            ]
+        )
+        if img_format == "jpg":
+            args.extend(["-q:v", str(quality_level)])
+        args.append(str(pattern))
 
-    proc = run_ffmpeg(
-        args,
-        tools,
-        command="frames",
-        reason="dense single-pass frame extraction",
-        timeout=300.0,
-        check=False,
-    )
+        proc = run_ffmpeg(
+            args,
+            tools,
+            command="frames",
+            reason="dense single-pass frame extraction",
+            timeout=300.0,
+            check=False,
+        )
+        return proc.stderr or ""
+
+    seek_base = lo - 1.0 if lo > 1.5 else 0.0
+    diagnostics = _decode_window(seek_base)
+    if (
+        seek_base > 0.0
+        and not _PTS_TIME_RE.search(diagnostics)
+        and (src_path.suffix.lower() in {".ts", ".mts", ".m2ts"} or hi <= 60.0)
+    ):
+        # Transport-stream or sparse-keyframe seeks may overshoot `hi`; retry from the start.
+        diagnostics = _decode_window(0.0)
 
     pts_list: list[float] = []
-    for match in _PTS_TIME_RE.finditer(proc.stderr or ""):
+    for match in _PTS_TIME_RE.finditer(diagnostics):
         try:
             pts_list.append(float(match.group(1)))
         except ValueError:

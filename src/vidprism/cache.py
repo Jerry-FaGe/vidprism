@@ -25,8 +25,8 @@ ENV_CACHE_DIR_VAR = "VIDPRISM_CACHE_DIR"
 META_FILENAME = "meta.json"
 ARTIFACT_INDEX_FILENAME = ".vidprism_cache.json"
 ARTIFACT_LOCK_FILENAME = ".vidprism_cache.lock"
-CACHE_SCHEMA_VERSION = 2
-_INDEX_VERSION = 2
+CACHE_SCHEMA_VERSION = 1
+_INDEX_VERSION = 1
 _INTERMEDIATE_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp")
 _YTDLP_FORMAT_FRAGMENT_RE = re.compile(r"\.f\d+(?:-[A-Za-z0-9]+)?\.[^.]+$", re.IGNORECASE)
 
@@ -510,7 +510,7 @@ def _allocate_path_in_index(
         owner = owners.get(name)
         candidate = output_dir / name
         if owner is None:
-            return (not candidate.exists()) or (output_dir.name == canonical_id)
+            return not candidate.exists()
         return _owner_allows_reuse(
             owner,
             canonical_id=canonical_id,
@@ -570,7 +570,7 @@ def _allocate_prefix_in_index(
                     schema_version=schema_version,
                 ):
                     return False
-        if output_dir.name != canonical_id and output_dir.is_dir():
+        if output_dir.is_dir():
             for existing in output_dir.glob(f"{prefix}_*{ext_suffix}"):
                 if sheet_pat.match(existing.name) and existing.name not in owners:
                     return False

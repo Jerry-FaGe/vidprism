@@ -60,14 +60,21 @@ def select_fixed_interval_timestamps(
     max_frames: int,
     *,
     display_offset: float = 0.0,
+    at_video_end: bool = True,
 ) -> tuple[list[SelectedFrame], float, bool, int]:
     """Select evenly spaced fixed-interval timestamps, capping cleanly across the full span.
 
     Preserves microsecond precision in `seek_sec` so high-fps sampling (e.g. 24/30/60 fps) does
-    not skip or duplicate frames due to millisecond rounding.
+    not skip or duplicate frames due to millisecond rounding. For interior time windows
+    (`at_video_end=False`), uses half-open `[span_start, span_end)` sampling (absorbing <=2ms
+    millisecond-quantized endpoint rounding); near physical EOF (`at_video_end=True`), keeps a
+    proportional tail guard so seeks stay inside valid media.
     """
     span = max(0.0, span_end - span_start)
-    tail_guard = min(0.1, span * 0.05)
+    if at_video_end:
+        tail_guard = min(0.1, span * 0.05)
+    else:
+        tail_guard = min(0.002, interval_sec * 0.25)
     safe_end = max(span_start, span_end - tail_guard)
     usable_span = max(0.0, safe_end - span_start)
     requested_count = max(1, int(math.floor(usable_span / interval_sec + 1e-9)) + 1)

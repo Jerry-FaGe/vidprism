@@ -19,7 +19,7 @@ from ..cache import (
 )
 from ..errors import ErrorCode, ExitCode, VidprismError, make_ffmpeg_missing_error
 from ..media_tools import MediaTools, detect_media_tools, probe_media, run_ffmpeg
-from ..models import ClipRange, CookieConfig, TargetSpec, build_envelope
+from ..models import ClipRange, CookieConfig, MediaProbe, TargetSpec, build_envelope
 from ..output import format_hms
 from ..providers.ytdlp import download_remote_media
 
@@ -57,8 +57,10 @@ def _build_artifact_dict(
     transcoded: bool,
     cached: bool,
     tools: MediaTools,
+    probe: MediaProbe | None = None,
 ) -> dict[str, Any]:
-    probe = probe_media(path, tools=tools)
+    if probe is None:
+        probe = probe_media(path, tools=tools)
     return {
         "path": str(path),
         "format": path.suffix.lstrip(".").lower() or "mp4",
@@ -286,51 +288,50 @@ def run_watch(
     )
     if cached_entry is not None:
         cached_path = output_dir / cached_entry["files"][0]
-        cached_mb = cached_path.stat().st_size / (1024 * 1024)
-        if cached_mb <= effective_max_mb * 1.02:
-            cached_probe = probe_media(cached_path, tools=resolved_tools)
-            cached_audio_ok = (
-                target.source.kind == "local"
-                or not cached_probe.probed
-                or cached_probe.has_audio
-                or silent_marker.is_file()
+        cached_probe = probe_media(cached_path, tools=resolved_tools)
+        cached_audio_ok = (
+            target.source.kind == "local"
+            or not cached_probe.probed
+            or cached_probe.has_audio
+            or silent_marker.is_file()
+        )
+        if cached_audio_ok:
+            cached_payload = cached_entry.get("payload") or {}
+            stored_eff_dur = cached_payload.get("effective_duration_sec")
+            cached_eff_dur = (
+                float(stored_eff_dur)
+                if isinstance(stored_eff_dur, (int, float))
+                else _compute_effective_duration(clip_range, None, cached_probe.duration_sec)
             )
-            if cached_audio_ok:
-                cached_payload = cached_entry.get("payload") or {}
-                stored_eff_dur = cached_payload.get("effective_duration_sec")
-                cached_eff_dur = (
-                    float(stored_eff_dur)
-                    if isinstance(stored_eff_dur, (int, float))
-                    else _compute_effective_duration(clip_range, None, cached_probe.duration_sec)
+            _enforce_duration_guardrail(
+                cached_eff_dur,
+                max_duration_sec=max_duration_sec,
+                allow_long=allow_long,
+                source=target.source,
+            )
+            cached_art = cached_payload.get("artifact") or {}
+            was_transcoded = bool(cached_art.get("transcoded", False))
+            artifact = _build_artifact_dict(
+                cached_path,
+                max_mb=effective_max_mb,
+                clip_range=clip_range,
+                transcoded=was_transcoded,
+                cached=True,
+                tools=resolved_tools,
+                probe=cached_probe,
+            )
+            if artifact["size_mb"] > effective_max_mb:
+                warnings.append(
+                    f"Final output ({artifact['size_mb']} MB) slightly exceeded --max-mb {effective_max_mb}; "
+                    "consider narrowing with --start/--end or lowering --max-height."
                 )
-                _enforce_duration_guardrail(
-                    cached_eff_dur,
-                    max_duration_sec=max_duration_sec,
-                    allow_long=allow_long,
-                    source=target.source,
-                )
-                cached_art = cached_payload.get("artifact") or {}
-                was_transcoded = bool(cached_art.get("transcoded", False))
-                artifact = _build_artifact_dict(
-                    cached_path,
-                    max_mb=effective_max_mb,
-                    clip_range=clip_range,
-                    transcoded=was_transcoded,
-                    cached=True,
-                    tools=resolved_tools,
-                )
-                if artifact["size_mb"] > effective_max_mb:
-                    warnings.append(
-                        f"Final output ({artifact['size_mb']} MB) slightly exceeded --max-mb {effective_max_mb}; "
-                        "consider narrowing with --start/--end or lowering --max-height."
-                    )
-                return build_envelope(
-                    "watch",
-                    status="ok",
-                    source=target.source,
-                    payload={"artifact": artifact},
-                    warnings=warnings,
-                )
+            return build_envelope(
+                "watch",
+                status="ok",
+                source=target.source,
+                payload={"artifact": artifact},
+                warnings=warnings,
+            )
 
     preferred_name = f"watch_h{max_height}_fps{max_fps}_mb{mb_tag}_{c_tag}.mp4"
 
@@ -442,6 +443,14 @@ def run_watch(
                         extra={"source": target.source},
                     )
 
+    if clip_range is not None and known_total_duration is not None and clip_range.start_sec >= known_total_duration:
+        raise VidprismError(
+            f"Clip start ({format_hms(clip_range.start_sec)}) is at or beyond video duration ({format_hms(known_total_duration)}).",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="watch",
+            exit_code=ExitCode.USAGE,
+        )
+
     # Guardrail check using unified planned/effective duration (never mixes full duration with trimmed clip).
     effective_dur = _compute_effective_duration(
         clip_range,
@@ -505,6 +514,15 @@ def run_watch(
             )
             transcoded = True
 
+        staged_probe = probe_media(staged_mp4, tools=resolved_tools)
+        if staged_probe.probed and not staged_probe.has_video:
+            raise VidprismError(
+                "The requested clip produced no video track.",
+                code=ErrorCode.TRANSCODE_FAILED,
+                component="watch",
+                exit_code=ExitCode.RUNTIME_ERROR,
+            )
+
         def _build_published_payload(final_paths: list[Path]) -> dict[str, Any]:
             art = _build_artifact_dict(
                 final_paths[0],
@@ -513,6 +531,7 @@ def run_watch(
                 transcoded=transcoded,
                 cached=False,
                 tools=resolved_tools,
+                probe=staged_probe,
             )
             return {
                 "artifact": art,
@@ -529,7 +548,8 @@ def run_watch(
                     staged_files=[staged_mp4],
                     preferred_names=[preferred_name],
                     payload_builder=_build_published_payload,
-                    reuse_existing=not no_cache,
+                    # Do not let generic cache verification revive an entry rejected by domain checks above.
+                    reuse_existing=not no_cache and cached_entry is None,
                 )
             ],
         )

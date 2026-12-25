@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from .bili_cli import (
     read_bili_cli_credential,
     sync_credentials_to_bili_cli,
 )
-from .qr import discard_qr_image
+from .qr import discard_qr_image, poll_bilibili_qr_once
 from .storage import (
     get_config_root,
     get_managed_cookies_path,
@@ -245,3 +246,55 @@ def get_auth_status_report(
         )
 
     return report
+
+
+def poll_login(
+    qr_key: str,
+    *,
+    sync_policy: SyncPolicy,
+    timeout: int | None = None,
+    on_scanned: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Poll once for chat clients or wait for confirmation with an optional scan notification."""
+    deadline = None if timeout is None else time.monotonic() + max(10, timeout)
+    while deadline is None or time.monotonic() < deadline:
+        result = poll_bilibili_qr_once(qr_key)
+        state = result["state"]
+        if state == "success":
+            return finalize_bilibili_login(
+                result["cookies"],
+                ac_time_value=result.get("ac_time_value", ""),
+                sync_policy=sync_policy,
+                qr_key=qr_key,
+            )
+        if state == "expired":
+            raise VidprismError(
+                result["message"],
+                code=ErrorCode.AUTH_REQUIRED,
+                component="auth",
+                exit_code=ExitCode.RUNTIME_ERROR,
+                fallback=(
+                    "Run `vidprism auth login --no-wait` to generate a fresh QR code."
+                    if timeout is None
+                    else "Run `vidprism auth login` again to generate a fresh QR code."
+                ),
+            )
+        if deadline is None:
+            return {
+                "authenticated": False,
+                "state": state,
+                "qrcode_key": qr_key,
+                "message": result["message"],
+            }
+        if state == "scanned" and on_scanned is not None:
+            on_scanned()
+            on_scanned = None
+        time.sleep(2.0)
+
+    raise VidprismError(
+        f"Bilibili QR login timed out after {timeout}s.",
+        code=ErrorCode.AUTH_REQUIRED,
+        component="auth",
+        exit_code=ExitCode.RUNTIME_ERROR,
+        fallback="Re-run `vidprism auth login` or use `--no-wait` + `--poll <key>` in agent chats.",
+    )

@@ -212,3 +212,86 @@ def test_watch_remote_already_trimmed_uses_clip_duration_for_guardrail(
     )
     assert res["status"] == "ok"
     assert res["artifact"]["duration_sec"] < 5.0
+
+
+def test_watch_near_eof_clip_never_publishes_videoless_mp4(sample_multiscene_mp4: Path) -> None:
+    from vidprism.media_tools import probe_media
+
+    spec = resolve_target(str(sample_multiscene_mp4))
+    try:
+        res = run_watch(spec, cookies=CookieConfig(), clip_range=ClipRange(11.99, 12.01))
+    except VidprismError as exc:
+        assert exc.code in {ErrorCode.INVALID_ARGUMENT, ErrorCode.TRANSCODE_FAILED}
+    else:
+        assert probe_media(Path(res["artifact"]["path"])).has_video is True
+
+
+def test_watch_rejected_silent_cache_replaced_by_new_audio_stream(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vidprism.media_tools import probe_media
+
+    tools = detect_media_tools()
+    muted = tmp_path / "muted.mp4"
+    run_ffmpeg(["-y", "-i", str(sample_multiscene_mp4), "-an", "-c:v", "copy", str(muted)], tools)
+    calls: list[str] = []
+
+    def fake_download(url: str, dest_dir: Path, *, pre_download_check=None, **kw):
+        has_aac = bool(calls)
+        calls.append("aac" if has_aac else "none")
+        assert pre_download_check is not None
+        pre_download_check({"duration": 12.0, "formats": [{"vcodec": "h264", "acodec": calls[-1]}]})
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        p = dest_dir / "video_h720.mp4"
+        p.write_bytes((sample_multiscene_mp4 if has_aac else muted).read_bytes())
+        return p, False
+
+    monkeypatch.setattr("vidprism.pipelines.watch.download_remote_media", fake_download)
+    out_dir = tmp_path / "shared_out"
+    spec = resolve_target("https://example.invalid/updated_audio.mp4")
+
+    first = run_watch(spec, cookies=CookieConfig(), out_dir=out_dir)["artifact"]
+    assert probe_media(Path(first["path"]), tools=tools).has_audio is False
+
+    # Switch internal cache so silent marker is absent and remote now offers AAC audio.
+    monkeypatch.setenv("VIDPRISM_CACHE_DIR", str(tmp_path / "fresh_internal"))
+    second = run_watch(spec, cookies=CookieConfig(), out_dir=out_dir)["artifact"]
+    assert calls == ["none", "aac"]
+    assert second["cached"] is False
+    assert probe_media(Path(second["path"]), tools=tools).has_audio is True
+
+
+def test_watch_oversize_soft_budget_reuses_cache_without_reencoding(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vidprism.pipelines import watch as watch_mod
+
+    tools = detect_media_tools()
+    long_video = tmp_path / "loop32s.mp4"
+    run_ffmpeg(["-y", "-stream_loop", "2", "-i", str(sample_multiscene_mp4), "-c", "copy", str(long_video)], tools)
+
+    transcode_calls = 0
+    orig_transcode = watch_mod._transcode_size_capped
+
+    def counted_transcode(*args, **kwargs):
+        nonlocal transcode_calls
+        transcode_calls += 1
+        return orig_transcode(*args, **kwargs)
+
+    monkeypatch.setattr(watch_mod, "_transcode_size_capped", counted_transcode)
+    spec = resolve_target(str(long_video))
+    clip = ClipRange(0.0, 32.0)
+
+    first = run_watch(spec, cookies=CookieConfig(), max_mb=0.12, clip_range=clip)
+    assert first["artifact"]["cached"] is False
+    assert first["warnings"]
+    assert transcode_calls == 1
+
+    second = run_watch(spec, cookies=CookieConfig(), max_mb=0.12, clip_range=clip)
+    assert second["artifact"]["cached"] is True
+    assert second["warnings"]
+    assert transcode_calls == 1

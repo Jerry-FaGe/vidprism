@@ -122,6 +122,7 @@ vidprism auth logout                       # 清除 vidprism 托管凭据（加 
 - **`ffmpeg` 探测优先级**：`FFMPEG_PATH` → 系统 `PATH` → `imageio-ffmpeg`（`vidprism[ffmpeg]`）。未安装 `ffmpeg` 时，`info` 照常可用，媒体处理命令优雅降级返回退出码 `3` 及跨平台安装命令，绝不裸抛栈追踪。
 - **登录态与 Cookie 优先级（默认安全、显式登录）**：`--cookies` → `VIDPRISM_COOKIES` → 显式 `--cookies-from-browser` → `vidprism` 托管凭据（`vidprism auth login` / `import`）→ 已有 `bilibili-cli` 凭据（`~/.bilibili-cli/credential.json` 自动复用）→ 匿名模式（随时可传 `--anonymous` 强制匿名）。默认绝不主动窥探浏览器数据库。
 - **与 [`bilibili-cli`](https://github.com/jackwener/bilibili-cli) 双向凭据互通与软协作**：`vidprism` 专注多模态看片，不做全站搜索、动态与点赞投币；如已用 `bili login` 登录，`vidprism` 自动复用其凭据；反之若本机装了 `bili` 且尚未登录，`vidprism auth login` 会自动同步（未装 `bili` 时不乱建目录，日后安装可运行 `vidprism auth sync-bili` 一键共享）。
+- **并发安全的统一产物缓存契约**：所有媒体与字幕产物统一经跨进程目录锁原子发布并在 `.vidprism_cache.json` 中记录归属与字节校验，多 Agent 进程并行写入同一 `--out` 目录也不会串片或覆盖用户既有文件。
 
 ---
 

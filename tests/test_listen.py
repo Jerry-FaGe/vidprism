@@ -102,3 +102,15 @@ def test_listen_missing_ffmpeg_raises_structured_error(sample_multiscene_mp4: Pa
         run_listen(spec, cookies=CookieConfig(), tools=missing, no_cache=True)
     assert exc_info.value.code == ErrorCode.FFMPEG_MISSING
     assert exc_info.value.exit_code == ExitCode.MISSING_DEPENDENCY
+
+
+def test_listen_wav_respects_50ms_short_clip(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+    res = run_listen(
+        spec,
+        cookies=CookieConfig(),
+        audio_format="wav",
+        clip_range=ClipRange(start_sec=1.0, end_sec=1.05),
+    )
+    with wave.open(res["artifact"]["path"], "rb") as wf:
+        assert wf.getnframes() == round(0.05 * wf.getframerate())

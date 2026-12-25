@@ -435,3 +435,215 @@ def test_frames_high_fps_short_clip_and_millisecond_sheet_labels(
     with pytest.raises(VidprismError) as exc_mix2:
         run_frames(spec, cookies=CookieConfig(), frame_range=FrameRange(0, 5), fps=10.0)
     assert exc_mix2.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+def test_frames_tail_range_no_backward_shift_and_past_end_rejected(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+
+    # 1. Last 50ms must not shift start backwards before 11.95s.
+    tail = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / "tail50",
+        grid="4x2",
+        tile_width=160,
+        fps=60.0,
+        clip_range=ClipRange(start_sec=11.95, end_sec=12.0),
+    )
+    delivered = [f for s in tail["sheets"] for f in s["frames"]]
+    assert delivered and min(f["time_sec"] for f in delivered) >= 11.95
+    assert tail["sampling"]["frames_selected"] == len(delivered)
+
+    # 2. Last 100ms reports delivered frame count consistently.
+    tail100 = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / "tail100",
+        grid="4x2",
+        tile_width=160,
+        fps=60.0,
+        clip_range=ClipRange(start_sec=11.90, end_sec=12.0),
+    )
+    delivered100 = [f for s in tail100["sheets"] for f in s["frames"]]
+    assert tail100["sampling"]["frames_selected"] == len(delivered100)
+
+    # 3. Wholly past-end range raises structured INVALID_ARGUMENT instead of silent tail frames.
+    with pytest.raises(VidprismError) as exc_past:
+        run_frames(
+            spec,
+            cookies=CookieConfig(),
+            out_dir=tmp_path / "past",
+            grid="4x2",
+            tile_width=160,
+            fps=60.0,
+            clip_range=ClipRange(start_sec=15.0, end_sec=16.0),
+        )
+    assert exc_past.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+def test_frames_partly_valid_frame_range_clamped_before_grid_sampling(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+
+    # 1x1 grid on 284:305 (288-frame video) clamps to 284:287 first so the selected frame is valid.
+    one_cell = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / "onecell",
+        grid="1x1",
+        max_sheets=1,
+        frame_range=FrameRange(284, 305),
+    )
+    items = [f for s in one_cell["sheets"] for f in s["frames"]]
+    assert len(items) == 1 and 284 <= items[0]["frame_index"] <= 287
+    assert one_cell["warnings"]
+
+    # 4x2 grid receives all 4 valid tail frames (284..287) after clamping.
+    eight_cell = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / "eightcell",
+        grid="4x2",
+        max_sheets=1,
+        frame_range=FrameRange(284, 305),
+    )
+    items8 = [f for s in eight_cell["sheets"] for f in s["frames"]]
+    assert [f["frame_index"] for f in items8] == [284, 285, 286, 287]
+    assert eight_cell["warnings"]
+
+
+def test_frames_rejects_frame_index_mixed_with_time_window(sample_multiscene_mp4: Path) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+    with pytest.raises(VidprismError) as exc_info:
+        run_frames(
+            spec,
+            cookies=CookieConfig(),
+            frame_indices=[5],
+            clip_range=ClipRange(start_sec=2.0, end_sec=3.0),
+        )
+    assert exc_info.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+@pytest.mark.parametrize("rate", [24, 30, 60])
+def test_frames_same_rate_dense_sampling_preserves_all_ten_frames(rate: int, tmp_path: Path) -> None:
+    from vidprism.media_tools import detect_media_tools, run_ffmpeg
+
+    tools = detect_media_tools()
+    if not tools.ffmpeg_available:
+        pytest.skip("Requires FFmpeg")
+    src = tmp_path / f"ramp_{rate}.mp4"
+    ramp = f"nullsrc=s=192x144:r={rate}:d=2,geq=lum='32+mod(N,30)*7':cb=128:cr=128"
+    run_ffmpeg(
+        [
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            ramp,
+            "-an",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            str(src),
+        ],
+        tools,
+    )
+    spec = resolve_target(str(src))
+    exact = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / f"exact_{rate}",
+        grid="5x2",
+        tile_width=192,
+        max_sheets=1,
+        img_format="png",
+        frame_range=FrameRange(0, 9),
+    )
+    timed = run_frames(
+        spec,
+        cookies=CookieConfig(),
+        out_dir=tmp_path / f"timed_{rate}",
+        grid="5x2",
+        tile_width=192,
+        max_sheets=1,
+        img_format="png",
+        fps=float(rate),
+        clip_range=ClipRange(start_sec=0.0, end_sec=round(10 / rate, 3)),
+    )
+
+    def _tile_centers(res: dict[str, object]) -> list[int]:
+        sheets = res["sheets"]
+        assert isinstance(sheets, list)
+        with Image.open(sheets[0]["path"]) as sheet:
+            return [int(sheet.getpixel((102 + 198 * (i % 5), 118 + 150 * (i // 5)))[0]) for i in range(10)]
+
+    ref = _tile_centers(exact)
+    assert len(set(ref)) == 10
+    assert _tile_centers(timed) == pytest.approx(ref, abs=2)
+
+
+def test_frames_vfr_mixed_hits_duplicates_and_order(tmp_path: Path) -> None:
+    from vidprism.media_tools import detect_media_tools, run_ffmpeg
+
+    tools = detect_media_tools()
+    if not tools.ffmpeg_available:
+        pytest.skip("Requires FFmpeg")
+    src = tmp_path / "vfr.mp4"
+    run_ffmpeg(
+        [
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=192x144:r=30:d=1",
+            "-an",
+            "-vf",
+            "select='eq(n,0)+eq(n,1)+eq(n,4)+eq(n,6)+eq(n,12)'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src),
+        ],
+        tools,
+    )
+    spec = resolve_target(str(src))
+    out_dir = tmp_path / "vfr_out"
+    run_frames(spec, cookies=CookieConfig(), out_dir=out_dir, frame_indices=[0, 2])
+    mixed = run_frames(spec, cookies=CookieConfig(), out_dir=out_dir, frame_indices=[4, 2, 3, 0, 2, 1])
+    warm = run_frames(spec, cookies=CookieConfig(), out_dir=out_dir, frame_indices=[1, 2, 0, 3, 2, 4])
+    assert mixed["cached"] is False and warm["cached"] is True
+    assert mixed["frames"][::-1] == warm["frames"]
+    assert [f["frame_index"] for f in mixed["frames"]] == [4, 2, 3, 0, 2, 1]
+    assert [f["time_sec"] for f in mixed["frames"]] == pytest.approx(
+        [12 / 30, 4 / 30, 6 / 30, 0.0, 4 / 30, 1 / 30], abs=1e-5
+    )
+
+
+def test_frames_legacy_unindexed_file_neither_used_nor_overwritten(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "legacy"
+    folder.mkdir()
+    legacy_file = folder / "frame_00-00-01_000.png"
+    Image.new("RGB", (10, 10), "green").save(legacy_file)
+    before = legacy_file.read_bytes()
+
+    spec = resolve_target(str(sample_multiscene_mp4))
+    res = run_frames(spec, cookies=CookieConfig(), out_dir=folder, at_timestamps=[1.0], img_format="png")
+    out_path = Path(res["frames"][0]["path"])
+    assert res["cached"] is False and out_path != legacy_file
+    assert legacy_file.read_bytes() == before
+    with Image.open(out_path) as im:
+        assert im.size == (640, 360)

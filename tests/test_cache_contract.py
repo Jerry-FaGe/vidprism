@@ -8,6 +8,9 @@ and warnings whether cold or cached; any difference must never serve a stale or 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +18,10 @@ import pytest
 from click.testing import CliRunner
 from PIL import Image
 
+import vidprism
 from vidprism import cache
 from vidprism.cli import cli
-from vidprism.pipelines import frames, listen, watch
+from vidprism.pipelines import frames, info, listen, watch
 
 
 def _invoke(src: Path, cmd: str, *args: str, out: Path | None = None, code: int = 0) -> dict[str, Any]:
@@ -187,3 +191,220 @@ def test_wav_size_warning_follows_current_limit_and_actionable_advice(
     assert "--bitrate" not in cold["warnings"][0]
     assert "--sample-rate" in cold["warnings"][0]
     assert not relaxed["warnings"]
+
+
+def test_index_disagrees_with_file_owner_misses_and_regenerates(
+    sample_multiscene_mp4: Path,
+    sample_static_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "shared"
+    opts = ("--at", "1", "--format", "png")
+    a = _invoke(sample_multiscene_mp4, "frames", *opts, out=folder)
+    b = _invoke(sample_static_mp4, "frames", *opts, out=folder)
+    expected_a = _file_of(a).read_bytes()
+    assert expected_a != _file_of(b).read_bytes()
+
+    index_file = folder / cache.ARTIFACT_INDEX_FILENAME
+    data = json.loads(index_file.read_text(encoding="utf-8"))
+    key_a = data["file_owners"][_file_of(a).name]["cache_key"]
+    key_b = data["file_owners"][_file_of(b).name]["cache_key"]
+    assert key_a != key_b
+
+    # Corrupt A's entry so it points at B's file while B still owns that file.
+    data["entries"][key_a]["files"] = [_file_of(b).name]
+    data["entries"][key_a]["file_sizes"] = {_file_of(b).name: _file_of(b).stat().st_size}
+    data["entries"][key_a]["payload"]["frame"]["path"] = str(_file_of(b))
+    index_file.write_text(json.dumps(data), encoding="utf-8")
+
+    retry = _invoke(sample_multiscene_mp4, "frames", *opts, out=folder)
+    assert not _is_cached(retry)
+    assert _file_of(retry).read_bytes() == expected_a
+
+
+def test_truncated_cached_image_is_not_served(sample_multiscene_mp4: Path) -> None:
+    cold = _invoke(sample_multiscene_mp4, "frames", "--at", "1", "--format", "png")
+    img_path = _file_of(cold)
+    img_path.write_bytes(img_path.read_bytes()[:16])
+
+    warm = _invoke(sample_multiscene_mp4, "frames", "--at", "1", "--format", "png")
+    assert not _is_cached(warm)
+    with Image.open(_file_of(warm)) as im:
+        im.load()
+
+
+def test_cache_index_save_failure_emits_warning(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cache,
+        "_save_artifact_index",
+        lambda output_dir, index: "Failed to persist cache index (.vidprism_cache.json): simulated error",
+    )
+    res = _invoke(sample_multiscene_mp4, "frames", "--at", "1", "--format", "png", out=tmp_path / "ro")
+    assert any("Failed to persist cache index" in w for w in res["warnings"])
+
+
+def test_info_out_preserves_project_meta_and_isolates_same_language_subtitles(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    meta = project / "meta.json"
+    original = b'{"project": "rough cut"}'
+    meta.write_bytes(original)
+    _invoke(sample_multiscene_mp4, "info", out=project)
+    assert meta.read_bytes() == original
+
+    def fake_extract(url: str, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "raw": {"duration": 5, "subtitles": {"zh": [{"ext": "vtt", "url": url}]}},
+            "parts": None,
+            "danmaku_url": None,
+        }
+
+    monkeypatch.setattr(info, "extract_remote_info", fake_extract)
+    monkeypatch.setattr(
+        info,
+        "fetch_subtitle_text_from_tracks",
+        lambda tracks: tracks[0]["url"].split("/")[-1],
+    )
+    shared = tmp_path / "subtitles"
+    runner = CliRunner()
+    ra = runner.invoke(cli, ["info", "https://example.invalid/A", "--out", str(shared), "--anonymous", "--json"])
+    rb = runner.invoke(cli, ["info", "https://example.invalid/B", "--out", str(shared), "--anonymous", "--json"])
+    assert ra.exit_code == 0 and rb.exit_code == 0
+    ja = json.loads(ra.output)
+    jb = json.loads(rb.output)
+    pa = Path(ja["subtitles"]["saved_path"])
+    pb = Path(jb["subtitles"]["saved_path"])
+    assert pa != pb
+    assert (pa.read_text(encoding="utf-8"), pb.read_text(encoding="utf-8")) == ("A", "B")
+
+
+def _spawn_frames_cli(src: Path, out_dir: Path, *extra: str) -> subprocess.Popen[bytes]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(vidprism.__file__).resolve().parents[1])
+    cmd = [
+        sys.executable,
+        "-c",
+        "from vidprism.cli import main; main()",
+        "frames",
+        str(src),
+        *extra,
+        "--out",
+        str(out_dir),
+        "--anonymous",
+        "--json",
+    ]
+    return subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def test_concurrent_two_processes_different_videos_same_out(
+    sample_multiscene_mp4: Path,
+    sample_static_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    inputs = [sample_multiscene_mp4, sample_static_mp4]
+    refs = [_file_of(_invoke(src, "frames", "--at", "1", "--format", "png")).read_bytes() for src in inputs]
+    assert refs[0] != refs[1]
+
+    for round_idx in range(3):
+        shared = tmp_path / f"race-diff-{round_idx}"
+        workers = [_spawn_frames_cli(src, shared, "--at", "1", "--format", "png") for src in inputs]
+        try:
+            outputs = [w.communicate(timeout=60) for w in workers]
+        finally:
+            for w in workers:
+                if w.poll() is None:
+                    w.kill()
+                    w.communicate()
+        assert all(w.returncode == 0 for w in workers), outputs
+        paths = [_file_of(json.loads(out)) for out, _ in outputs]
+        assert len(set(paths)) == 2
+        assert [p.read_bytes() == ref for p, ref in zip(paths, refs, strict=True)] == [True, True]
+
+        # Subsequent lookups must both hit cache cleanly with matching bytes.
+        for src, ref in zip(inputs, refs, strict=True):
+            warm = _invoke(src, "frames", "--at", "1", "--format", "png", out=shared)
+            assert _is_cached(warm)
+            assert _file_of(warm).read_bytes() == ref
+
+
+def test_concurrent_two_processes_same_video_and_distinct_params(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    ref1 = _file_of(_invoke(sample_multiscene_mp4, "frames", "--at", "1", "--format", "png")).read_bytes()
+    ref2 = _file_of(_invoke(sample_multiscene_mp4, "frames", "--at", "2", "--format", "png")).read_bytes()
+
+    # 1. Identical concurrent requests share the same slot cleanly without corrupting output.
+    same_dir = tmp_path / "race-same"
+    same_workers = [_spawn_frames_cli(sample_multiscene_mp4, same_dir, "--at", "1", "--format", "png") for _ in range(2)]
+    try:
+        same_out = [w.communicate(timeout=60) for w in same_workers]
+    finally:
+        for w in same_workers:
+            if w.poll() is None:
+                w.kill()
+                w.communicate()
+    assert all(w.returncode == 0 for w in same_workers), same_out
+    same_paths = [_file_of(json.loads(out)) for out, _ in same_out]
+    assert len(set(same_paths)) == 1
+    assert same_paths[0].read_bytes() == ref1
+
+    # 2. Distinct concurrent requests in one directory keep both index entries intact.
+    diff_dir = tmp_path / "race-params"
+    diff_workers = [
+        _spawn_frames_cli(sample_multiscene_mp4, diff_dir, "--at", "1", "--format", "png"),
+        _spawn_frames_cli(sample_multiscene_mp4, diff_dir, "--at", "2", "--format", "png"),
+    ]
+    try:
+        diff_out = [w.communicate(timeout=60) for w in diff_workers]
+    finally:
+        for w in diff_workers:
+            if w.poll() is None:
+                w.kill()
+                w.communicate()
+    assert all(w.returncode == 0 for w in diff_workers), diff_out
+    warm1 = _invoke(sample_multiscene_mp4, "frames", "--at", "1", "--format", "png", out=diff_dir)
+    warm2 = _invoke(sample_multiscene_mp4, "frames", "--at", "2", "--format", "png", out=diff_dir)
+    assert _is_cached(warm1) and _file_of(warm1).read_bytes() == ref1
+    assert _is_cached(warm2) and _file_of(warm2).read_bytes() == ref2
+
+
+def test_batch_frame_index_uses_constant_index_io(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counts = {"load": 0, "save": 0}
+    orig_load = cache._load_artifact_index
+    orig_save = cache._save_artifact_index
+
+    def counted_load(output_dir: Path) -> dict[str, Any]:
+        counts["load"] += 1
+        return orig_load(output_dir)
+
+    def counted_save(output_dir: Path, index: dict[str, Any]) -> str | None:
+        counts["save"] += 1
+        return orig_save(output_dir, index)
+
+    monkeypatch.setattr(cache, "_load_artifact_index", counted_load)
+    monkeypatch.setattr(cache, "_save_artifact_index", counted_save)
+
+    batch_arg = ",".join(str(i) for i in range(40))
+    out_dir = tmp_path / "batch40"
+    cold = _invoke(sample_multiscene_mp4, "frames", "--frame", batch_arg, out=out_dir)
+    assert not _is_cached(cold) and len(cold["frames"]) == 40
+    assert counts["load"] <= 2 and counts["save"] == 1
+
+    counts["load"] = 0
+    counts["save"] = 0
+    warm = _invoke(sample_multiscene_mp4, "frames", "--frame", batch_arg, out=out_dir)
+    assert _is_cached(warm) and len(warm["frames"]) == 40
+    assert counts["load"] == 1 and counts["save"] == 0

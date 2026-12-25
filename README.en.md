@@ -122,6 +122,7 @@ vidprism auth logout                       # Clear vidprism credentials (--all a
 - **`ffmpeg` resolution priority**: `FFMPEG_PATH` → system `PATH` → `imageio-ffmpeg` (`vidprism[ffmpeg]`). When absent, `info` continues to work and media commands exit with code `3` and structured cross-platform install hints (never raw tracebacks).
 - **Safe opt-in authentication chain**: `--cookies` → `VIDPRISM_COOKIES` → explicit `--cookies-from-browser` → managed `vidprism` login (`vidprism auth login`/`import`) → existing `bilibili-cli` credentials (`~/.bilibili-cli/credential.json`) → anonymous mode (pass `--anonymous` anytime to force anonymous). Never sniffs browser cookie databases by default.
 - **Bidirectional credential interop with [`bilibili-cli`](https://github.com/jackwener/bilibili-cli)**: `vidprism` stays focused on multimodal video consumption (no site search, feeds, or write actions). If `bili login` was already used, `vidprism` reuses it automatically; conversely, `vidprism auth login` auto-syncs to `bilibili-cli` when installed without credentials (never touches `~/.bilibili-cli` if not installed; run `vidprism auth sync-bili` anytime later).
+- **Concurrency-safe artifact cache contract**: All media and subtitle artifacts publish atomically under a cross-process directory lock with ownership and byte-size verification in `.vidprism_cache.json`, so parallel agent invocations sharing `--out` never collide or overwrite unrelated files.
 
 ---
 

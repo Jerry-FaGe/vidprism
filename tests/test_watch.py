@@ -148,3 +148,67 @@ def test_watch_missing_ffmpeg_degradation_on_clip(sample_multiscene_mp4: Path) -
         )
     assert exc_info.value.code == ErrorCode.FFMPEG_MISSING
     assert exc_info.value.exit_code == ExitCode.MISSING_DEPENDENCY
+
+
+def test_watch_duration_guardrail_consistent_across_cold_warm_nocache(
+    sample_multiscene_mp4: Path,
+) -> None:
+    spec = resolve_target(str(sample_multiscene_mp4))
+    clip = ClipRange(start_sec=1.0, end_sec=2.03)
+    cold = run_watch(spec, cookies=CookieConfig(), clip_range=clip, max_duration_sec=1.03)
+    warm = run_watch(spec, cookies=CookieConfig(), clip_range=clip, max_duration_sec=1.03)
+    fresh = run_watch(spec, cookies=CookieConfig(), clip_range=clip, max_duration_sec=1.03, no_cache=True)
+    assert cold["status"] == warm["status"] == fresh["status"] == "ok"
+    assert cold["artifact"]["cached"] is False
+    assert warm["artifact"]["cached"] is True
+    assert cold["artifact"]["transcoded"] is True
+    assert warm["artifact"]["transcoded"] is True
+
+
+def test_watch_budget_precision_matches_encoder_strategy(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    from vidprism.media_tools import probe_media
+
+    spec = resolve_target(str(sample_multiscene_mp4))
+    clip = ClipRange(start_sec=0.0, end_sec=3.0)
+    run_watch(spec, cookies=CookieConfig(), clip_range=clip, max_mb=9.9999)
+    warm = run_watch(spec, cookies=CookieConfig(), clip_range=clip, max_mb=10.0)
+    fresh = run_watch(
+        spec,
+        cookies=CookieConfig(),
+        clip_range=clip,
+        max_mb=10.0,
+        no_cache=True,
+        out_dir=tmp_path / "fresh",
+    )
+    tools = detect_media_tools()
+    ch_warm = probe_media(Path(warm["artifact"]["path"]), tools=tools).audio_channels
+    ch_fresh = probe_media(Path(fresh["artifact"]["path"]), tools=tools).audio_channels
+    assert ch_warm is not None and ch_warm == ch_fresh == 2
+
+
+def test_watch_remote_already_trimmed_uses_clip_duration_for_guardrail(
+    sample_multiscene_mp4: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_spec = resolve_target(str(sample_multiscene_mp4))
+    cut = run_watch(local_spec, cookies=CookieConfig(), clip_range=ClipRange(1.0, 3.0))
+    cut_path = Path(cut["artifact"]["path"])
+
+    def fake_download(url: str, dest_dir: Path, *, pre_download_check=None, **kwargs):
+        assert pre_download_check is not None
+        pre_download_check({"duration": 12.0, "formats": [{"acodec": "aac", "vcodec": "h264"}]})
+        return cut_path, True
+
+    monkeypatch.setattr("vidprism.pipelines.watch.download_remote_media", fake_download)
+    remote_spec = resolve_target("https://example.invalid/trimmed_test.mp4")
+    res = run_watch(
+        remote_spec,
+        cookies=CookieConfig(),
+        clip_range=ClipRange(1.0, 3.0),
+        max_duration_sec=5.0,
+    )
+    assert res["status"] == "ok"
+    assert res["artifact"]["duration_sec"] < 5.0

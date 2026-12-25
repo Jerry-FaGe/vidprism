@@ -261,7 +261,7 @@ def test_import_cookies_file_and_cli_auth_commands(tmp_path: Path, monkeypatch: 
 
     # CLI auth status & logout roundtrip
     monkeypatch.setattr(
-        "vidprism.auth.verify_bilibili_cookies",
+        "vidprism.auth.verification.verify_bilibili_cookies",
         lambda *a, **kw: {"valid": True, "uid": "555", "uname": "ImportedUP", "vip": False},
     )
     runner = CliRunner()
@@ -344,7 +344,7 @@ def test_is_bili_cli_present_ignores_unrelated_bili_binary(
 
     # Unrelated `bili` binary (e.g. billion-context proxy or JS bundler) -> False
     monkeypatch.setattr(
-        "vidprism.auth.subprocess.run",
+        "vidprism.auth.bili_cli.subprocess.run",
         lambda *a, **kw: subprocess.CompletedProcess(
             args=a[0], returncode=0, stdout="bili 0.1.219 — billion-context proxy\n", stderr=""
         ),
@@ -353,7 +353,7 @@ def test_is_bili_cli_present_ignores_unrelated_bili_binary(
 
     # Genuine bilibili-cli -> True
     monkeypatch.setattr(
-        "vidprism.auth.subprocess.run",
+        "vidprism.auth.bili_cli.subprocess.run",
         lambda *a, **kw: subprocess.CompletedProcess(
             args=a[0], returncode=0, stdout="Usage: bili [OPTIONS]\n  A CLI for Bilibili\n", stderr=""
         ),

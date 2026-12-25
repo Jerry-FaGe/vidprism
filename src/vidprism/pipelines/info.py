@@ -5,11 +5,18 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..cache import get_video_cache_dir, resolve_output_dir, touch_cache_meta
+from ..cache import (
+    ArtifactPublishItem,
+    get_video_cache_dir,
+    publish_artifact_batch,
+    resolve_output_dir,
+    touch_cache_meta,
+)
 from ..errors import DegradedItem
 from ..media_tools import MediaTools, detect_media_tools
 from ..models import CookieConfig, StatusKind, TargetSpec, build_envelope
@@ -170,22 +177,45 @@ def _compute_budget_hints(
 
 def _save_subtitle_file(
     dest_dir: Path,
+    canonical_id: str,
     lang: str,
+    sub_source: str,
     text: str,
     *,
     full_subtitles: bool,
-) -> tuple[str, int, str, bool]:
+) -> tuple[str, int, str, bool, list[str]]:
     safe_lang = _SAFE_LANG_RE.sub("_", lang or "sub").strip("_") or "sub"
-    sub_path = dest_dir / f"subtitles_{safe_lang}.txt"
-    sub_path.write_text(text, encoding="utf-8")
+    safe_source = _SAFE_LANG_RE.sub("_", sub_source or "sub").strip("_") or "sub"
+    with tempfile.TemporaryDirectory(prefix="vidprism_sub_") as tmp_dir_str:
+        staged = Path(tmp_dir_str) / f"subtitles_{safe_lang}.txt"
+        staged.write_text(text, encoding="utf-8")
+        published, index_warnings = publish_artifact_batch(
+            dest_dir,
+            [
+                ArtifactPublishItem(
+                    canonical_id=canonical_id,
+                    command="info_subtitle",
+                    params={"lang": safe_lang, "source": safe_source},
+                    staged_files=[staged],
+                    preferred_names=[f"subtitles_{safe_lang}.txt"],
+                    payload_builder=lambda paths: {
+                        "path": str(paths[0]),
+                        "lang": safe_lang,
+                        "source": safe_source,
+                    },
+                    reuse_existing=False,
+                )
+            ],
+        )
+    sub_path = published[0].paths[0]
     char_count = len(text)
     if full_subtitles or char_count <= INLINE_SUBTITLE_MAX_CHARS:
-        return str(sub_path), char_count, text, False
+        return str(sub_path), char_count, text, False, index_warnings
     excerpt = (
         text[:EXCERPT_SUBTITLE_CHARS].rstrip()
         + "\n... (truncated; read full transcript from saved_path or pass --full-subtitles)"
     )
-    return str(sub_path), char_count, excerpt, True
+    return str(sub_path), char_count, excerpt, True, index_warnings
 
 
 def run_info(
@@ -204,12 +234,9 @@ def run_info(
 ) -> dict[str, Any]:
     """Execute Shelf 0 (`info`) for local or remote video targets."""
     resolved_tools = detect_media_tools() if tools is None else tools
-    work_dir = (
-        resolve_output_dir(target.source.canonical_id, out_dir)
-        if out_dir is not None
-        else get_video_cache_dir(target.source.canonical_id, create=True)
-    )
-    touch_cache_meta(work_dir, target.source)
+    cache_dir = get_video_cache_dir(target.source.canonical_id, create=True)
+    output_dir = resolve_output_dir(target.source.canonical_id, out_dir)
+    touch_cache_meta(cache_dir, target.source)
 
     warnings: list[str] = list(target.warnings)
     degraded: list[DegradedItem] = []
@@ -231,7 +258,7 @@ def run_info(
             "streams_summary": local_data["streams_summary"],
             "subtitles": local_data["subtitles"],
             "budget_hints": budget_hints,
-            "cache_dir": str(work_dir),
+            "cache_dir": str(cache_dir),
         }
         status: StatusKind = "partial" if degraded else "ok"
         return build_envelope(
@@ -326,9 +353,15 @@ def run_info(
         if chosen_lang and tracks:
             sub_text = fetch_subtitle_text_from_tracks(tracks)
             if sub_text:
-                saved_path, char_count, excerpt, excerpt_trunc = _save_subtitle_file(
-                    work_dir, chosen_lang, sub_text, full_subtitles=full_subtitles
+                saved_path, char_count, excerpt, excerpt_trunc, sub_warns = _save_subtitle_file(
+                    output_dir,
+                    target.source.canonical_id,
+                    chosen_lang,
+                    sub_source,
+                    sub_text,
+                    full_subtitles=full_subtitles,
                 )
+                warnings.extend(sub_warns)
                 subtitles_block["saved_path"] = saved_path
                 subtitles_block["char_count"] = char_count
                 subtitles_block["excerpt"] = excerpt
@@ -428,12 +461,15 @@ def run_info(
                     subtitles_block["languages"] = player_res.available_languages[:10]
                     subtitles_block["source"] = player_res.source
                 if player_res.selected_lang and player_res.subtitle_text:
-                    saved_path, char_count, excerpt, excerpt_trunc = _save_subtitle_file(
-                        work_dir,
+                    saved_path, char_count, excerpt, excerpt_trunc, sub_warns = _save_subtitle_file(
+                        output_dir,
+                        target.source.canonical_id,
                         player_res.selected_lang,
+                        player_res.source,
                         player_res.subtitle_text,
                         full_subtitles=full_subtitles,
                     )
+                    warnings.extend(sub_warns)
                     subtitles_block["saved_path"] = saved_path
                     subtitles_block["char_count"] = char_count
                     subtitles_block["excerpt"] = excerpt
@@ -508,7 +544,7 @@ def run_info(
         "streams_summary": streams_summary,
         "subtitles": subtitles_block,
         "budget_hints": budget_hints,
-        "cache_dir": str(work_dir),
+        "cache_dir": str(cache_dir),
     }
     if parts_info:
         payload["parts"] = parts_info

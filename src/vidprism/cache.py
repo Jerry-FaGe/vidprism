@@ -8,9 +8,12 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +24,15 @@ from .models import ClipRange, SourceInfo
 ENV_CACHE_DIR_VAR = "VIDPRISM_CACHE_DIR"
 META_FILENAME = "meta.json"
 ARTIFACT_INDEX_FILENAME = ".vidprism_cache.json"
-CACHE_SCHEMA_VERSION = 1
+ARTIFACT_LOCK_FILENAME = ".vidprism_cache.lock"
+CACHE_SCHEMA_VERSION = 2
+_INDEX_VERSION = 2
 _INTERMEDIATE_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp")
 _YTDLP_FORMAT_FRAGMENT_RE = re.compile(r"\.f\d+(?:-[A-Za-z0-9]+)?\.[^.]+$", re.IGNORECASE)
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_LOCK_STATE = threading.local()
 
 
 def _format_sec_tag(seconds: float) -> str:
@@ -261,37 +270,208 @@ def build_artifact_cache_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def _normalize_lock_key(output_dir: Path) -> str:
+    try:
+        resolved = str(output_dir.resolve())
+    except OSError:
+        resolved = str(output_dir)
+    return resolved.lower() if sys.platform == "win32" else resolved
+
+
+def _get_thread_lock(lock_key: str) -> threading.RLock:
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[lock_key] = lock
+        return lock
+
+
+def _acquire_os_file_lock(lock_path: Path, *, timeout: float = 30.0) -> int:
+    """Acquire a non-blocking cross-process exclusive file lock with bounded backoff."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + max(0.1, timeout)
+    sleep_s = 0.005
+
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\0")
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return fd
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for cache lock: {lock_path}") from None
+                    time.sleep(sleep_s)
+                    sleep_s = min(0.05, sleep_s * 1.5)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for cache lock: {lock_path}") from None
+                    time.sleep(sleep_s)
+                    sleep_s = min(0.05, sleep_s * 1.5)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _release_os_file_lock(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@contextmanager
+def artifact_index_lock(output_dir: Path, *, timeout: float = 30.0) -> Iterator[None]:
+    """Re-entrant thread + cross-process lock guarding `.vidprism_cache.json` and artifact publishing."""
+    lock_key = _normalize_lock_key(output_dir)
+    tlock = _get_thread_lock(lock_key)
+    depths_raw: dict[str, int] | None = getattr(_LOCK_STATE, "depths", None)
+    if depths_raw is None:
+        depths_raw = {}
+        _LOCK_STATE.depths = depths_raw
+    depths = depths_raw
+
+    with tlock:
+        current_depth = depths.get(lock_key, 0)
+        if current_depth > 0:
+            depths[lock_key] = current_depth + 1
+            try:
+                yield
+            finally:
+                depths[lock_key] = current_depth
+            return
+
+        fd = _acquire_os_file_lock(output_dir / ARTIFACT_LOCK_FILENAME, timeout=timeout)
+        depths[lock_key] = 1
+        try:
+            yield
+        finally:
+            depths.pop(lock_key, None)
+            _release_os_file_lock(fd)
+
+
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay: float = 0.015) -> None:
+    for attempt in range(attempts):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay)
+
+
+def _publish_staged_file(staged: Path, target: Path) -> int:
+    """Atomically publish `staged` into `target` (safe across drives/volumes)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        same_file = staged.resolve() == target.resolve()
+    except OSError:
+        same_file = False
+    if same_file:
+        return target.stat().st_size
+
+    try:
+        _replace_with_retry(staged, target)
+    except OSError:
+        tmp_in_dir = target.parent / (
+            f".vidprism_stage.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}{target.suffix}"
+        )
+        try:
+            shutil.copy2(staged, tmp_in_dir)
+            _replace_with_retry(tmp_in_dir, target)
+        except Exception:
+            try:
+                tmp_in_dir.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return target.stat().st_size
+
+
+def _empty_artifact_index() -> dict[str, Any]:
+    return {"index_version": _INDEX_VERSION, "entries": {}, "file_owners": {}}
+
+
 def _load_artifact_index(output_dir: Path) -> dict[str, Any]:
     index_path = output_dir / ARTIFACT_INDEX_FILENAME
     if not index_path.is_file():
-        return {"index_version": 1, "entries": {}, "file_owners": {}}
-    try:
-        data = json.loads(index_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {"index_version": 1, "entries": {}, "file_owners": {}}
-        entries = data.get("entries")
-        owners = data.get("file_owners")
-        return {
-            "index_version": 1,
-            "entries": entries if isinstance(entries, dict) else {},
-            "file_owners": owners if isinstance(owners, dict) else {},
-        }
-    except (OSError, json.JSONDecodeError):
-        return {"index_version": 1, "entries": {}, "file_owners": {}}
+        return _empty_artifact_index()
+    for attempt in range(5):
+        try:
+            data = json.loads(index_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return _empty_artifact_index()
+            entries = data.get("entries")
+            owners = data.get("file_owners")
+            return {
+                "index_version": _INDEX_VERSION,
+                "entries": entries if isinstance(entries, dict) else {},
+                "file_owners": owners if isinstance(owners, dict) else {},
+            }
+        except PermissionError:
+            if attempt + 1 < 5:
+                time.sleep(0.01)
+                continue
+            return _empty_artifact_index()
+        except (OSError, json.JSONDecodeError):
+            return _empty_artifact_index()
+    return _empty_artifact_index()
 
 
-def _save_artifact_index(output_dir: Path, index: dict[str, Any]) -> None:
+def _save_artifact_index(output_dir: Path, index: dict[str, Any]) -> str | None:
     output_dir.mkdir(parents=True, exist_ok=True)
     index_path = output_dir / ARTIFACT_INDEX_FILENAME
-    tmp_path = output_dir / f".vidprism_cache.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp_path = output_dir / f".vidprism_cache.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
     try:
         tmp_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp_path.replace(index_path)
-    except OSError:
+        _replace_with_retry(tmp_path, index_path)
+        return None
+    except OSError as exc:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+        return f"Failed to persist cache index ({index_path.name}): {exc}"
 
 
 def _owner_allows_reuse(
@@ -311,70 +491,76 @@ def _owner_allows_reuse(
     return owner.get("schema_version") != schema_version
 
 
-def allocate_artifact_path(
+def _allocate_path_in_index(
     output_dir: Path,
+    index: dict[str, Any],
     preferred_name: str,
     *,
     canonical_id: str,
     cache_key: str,
+    reserved_names: set[str] | None = None,
 ) -> Path:
-    """Allocate a collision-free output path while keeping single-video filenames clean.
-
-    When multiple sources share one `--out` directory (or distinct parameter sets collide on the
-    same readable name), appends a short source/key suffix so prior artifacts are never overwritten.
-    """
-    index = _load_artifact_index(output_dir)
     owners = index["file_owners"]
     schema_version = CACHE_SCHEMA_VERSION
+    reserved = reserved_names if reserved_names is not None else set()
 
-    candidate = output_dir / preferred_name
-    owner = owners.get(preferred_name)
-    if owner is None:
-        if not candidate.exists() or output_dir.name == canonical_id:
-            return candidate
-    elif _owner_allows_reuse(
-        owner,
-        canonical_id=canonical_id,
-        cache_key=cache_key,
-        schema_version=schema_version,
-    ):
-        return candidate
+    def _name_available(name: str) -> bool:
+        if name in reserved:
+            return False
+        owner = owners.get(name)
+        candidate = output_dir / name
+        if owner is None:
+            return (not candidate.exists()) or (output_dir.name == canonical_id)
+        return _owner_allows_reuse(
+            owner,
+            canonical_id=canonical_id,
+            cache_key=cache_key,
+            schema_version=schema_version,
+        )
+
+    if _name_available(preferred_name):
+        reserved.add(preferred_name)
+        return output_dir / preferred_name
 
     stem = Path(preferred_name).stem
     suffix = Path(preferred_name).suffix
     src_tag = _short_source_tag(canonical_id)
-    for tag in (src_tag, cache_key[:8], f"{src_tag}_{cache_key[:8]}"):
+    for tag in (src_tag, cache_key[:8], f"{src_tag}_{cache_key[:8]}", f"{src_tag}_{cache_key[:12]}"):
         alt_name = f"{stem}_{tag}{suffix}"
-        alt_owner = owners.get(alt_name)
-        alt_path = output_dir / alt_name
-        if alt_owner is None and not alt_path.exists():
-            return alt_path
-        if alt_owner is not None and _owner_allows_reuse(
-            alt_owner,
-            canonical_id=canonical_id,
-            cache_key=cache_key,
-            schema_version=schema_version,
-        ):
-            return alt_path
-    return output_dir / f"{stem}_{src_tag}_{cache_key[:12]}{suffix}"
+        if _name_available(alt_name):
+            reserved.add(alt_name)
+            return output_dir / alt_name
+
+    counter = 1
+    while True:
+        alt_name = f"{stem}_{src_tag}_{cache_key[:12]}_{counter}{suffix}"
+        if _name_available(alt_name):
+            reserved.add(alt_name)
+            return output_dir / alt_name
+        counter += 1
 
 
-def allocate_artifact_prefix(
+def _allocate_prefix_in_index(
     output_dir: Path,
+    index: dict[str, Any],
     preferred_prefix: str,
     *,
     canonical_id: str,
     cache_key: str,
     ext: str,
+    file_count: int = 0,
+    reserved_names: set[str] | None = None,
 ) -> str:
-    """Allocate a collision-free multi-file prefix (e.g. contact sheets) in `output_dir`."""
-    index = _load_artifact_index(output_dir)
     owners = index["file_owners"]
     schema_version = CACHE_SCHEMA_VERSION
     ext_suffix = f".{ext.lstrip('.').lower()}"
+    reserved = reserved_names if reserved_names is not None else set()
 
     def _prefix_free(prefix: str) -> bool:
         sheet_pat = re.compile(rf"^{re.escape(prefix)}_\d+{re.escape(ext_suffix)}$", re.IGNORECASE)
+        for name in reserved:
+            if sheet_pat.match(name):
+                return False
         for fname, owner in owners.items():
             if sheet_pat.match(fname):
                 if not _owner_allows_reuse(
@@ -390,28 +576,39 @@ def allocate_artifact_prefix(
                     return False
         return True
 
+    chosen: str | None = None
     if _prefix_free(preferred_prefix):
-        return preferred_prefix
+        chosen = preferred_prefix
+    else:
+        src_tag = _short_source_tag(canonical_id)
+        for tag in (src_tag, cache_key[:8], f"{src_tag}_{cache_key[:8]}", f"{src_tag}_{cache_key[:12]}"):
+            alt_prefix = f"{preferred_prefix}_{tag}"
+            if _prefix_free(alt_prefix):
+                chosen = alt_prefix
+                break
+        if chosen is None:
+            counter = 1
+            while True:
+                alt_prefix = f"{preferred_prefix}_{src_tag}_{cache_key[:12]}_{counter}"
+                if _prefix_free(alt_prefix):
+                    chosen = alt_prefix
+                    break
+                counter += 1
 
-    src_tag = _short_source_tag(canonical_id)
-    for tag in (src_tag, cache_key[:8], f"{src_tag}_{cache_key[:8]}"):
-        alt_prefix = f"{preferred_prefix}_{tag}"
-        if _prefix_free(alt_prefix):
-            return alt_prefix
-    return f"{preferred_prefix}_{src_tag}_{cache_key[:12]}"
+    for idx in range(1, file_count + 1):
+        reserved.add(f"{chosen}_{idx:02d}{ext_suffix}")
+    return chosen
 
 
-def lookup_artifact_cache(
+def _verify_entry_in_index(
     output_dir: Path,
+    index: dict[str, Any],
     *,
+    key: str,
     canonical_id: str,
     command: str,
-    params: dict[str, Any],
+    schema_version: int,
 ) -> dict[str, Any] | None:
-    """Return verified cached artifact record matching current schema, source, command, and params."""
-    schema_version = CACHE_SCHEMA_VERSION
-    key = build_artifact_cache_key(canonical_id, command, params, schema_version=schema_version)
-    index = _load_artifact_index(output_dir)
     entry = index["entries"].get(key)
     if not isinstance(entry, dict):
         return None
@@ -424,13 +621,280 @@ def lookup_artifact_cache(
     files = entry.get("files")
     if not isinstance(files, list) or not files:
         return None
+    file_sizes = entry.get("file_sizes")
+    if not isinstance(file_sizes, dict):
+        return None
+
+    owners = index["file_owners"]
     for fname in files:
         if not isinstance(fname, str):
             return None
+        owner = owners.get(fname)
+        if not isinstance(owner, dict):
+            return None
+        if (
+            owner.get("canonical_id") != canonical_id
+            or owner.get("cache_key") != key
+            or owner.get("schema_version") != schema_version
+        ):
+            return None
+        expected_size = file_sizes.get(fname)
+        if not isinstance(expected_size, int) or expected_size <= 0:
+            return None
         fpath = output_dir / fname
-        if not fpath.is_file() or fpath.stat().st_size <= 0:
+        try:
+            st = fpath.stat()
+        except OSError:
+            return None
+        if not fpath.is_file() or st.st_size != expected_size:
             return None
     return copy.deepcopy(entry)
+
+
+@dataclass(slots=True)
+class ArtifactPublishItem:
+    """One logical artifact entry (1 or more staged files) to publish atomically under lock."""
+
+    canonical_id: str
+    command: str
+    params: dict[str, Any]
+    staged_files: list[Path]
+    preferred_names: list[str] | None = None
+    preferred_prefix: str | None = None
+    prefix_ext: str | None = None
+    payload_builder: Callable[[list[Path]], dict[str, Any]] | None = None
+    payload: dict[str, Any] | None = None
+    warnings: list[str] = field(default_factory=list)
+    reuse_existing: bool = True
+
+
+@dataclass(slots=True)
+class PublishedArtifact:
+    """Resolved result after atomic lock-protected publishing or concurrent-hit reuse."""
+
+    paths: list[Path]
+    payload: dict[str, Any]
+    warnings: list[str]
+    reused_existing: bool = False
+
+
+def lookup_artifact_cache_batch(
+    output_dir: Path,
+    requests: list[tuple[str, str, dict[str, Any]]],
+) -> list[dict[str, Any] | None]:
+    """Batch-lookup verified artifact entries with at most one lock & index read."""
+    if not requests:
+        return []
+    index_path = output_dir / ARTIFACT_INDEX_FILENAME
+    if not index_path.is_file():
+        return [None] * len(requests)
+
+    schema_version = CACHE_SCHEMA_VERSION
+    with artifact_index_lock(output_dir):
+        index = _load_artifact_index(output_dir)
+        results: list[dict[str, Any] | None] = []
+        for canonical_id, command, params in requests:
+            key = build_artifact_cache_key(canonical_id, command, params, schema_version=schema_version)
+            results.append(
+                _verify_entry_in_index(
+                    output_dir,
+                    index,
+                    key=key,
+                    canonical_id=canonical_id,
+                    command=command,
+                    schema_version=schema_version,
+                )
+            )
+        return results
+
+
+def publish_artifact_batch(
+    output_dir: Path,
+    items: list[ArtifactPublishItem],
+) -> tuple[list[PublishedArtifact], list[str]]:
+    """Atomically allocate paths, move staged files into place, and commit `.vidprism_cache.json` once."""
+    if not items:
+        return [], []
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    schema_version = CACHE_SCHEMA_VERSION
+    results: list[PublishedArtifact] = []
+    index_warnings: list[str] = []
+
+    with artifact_index_lock(output_dir):
+        index = _load_artifact_index(output_dir)
+        reserved_names: set[str] = set()
+        dirty = False
+
+        for item in items:
+            key = build_artifact_cache_key(
+                item.canonical_id,
+                item.command,
+                item.params,
+                schema_version=schema_version,
+            )
+            if item.reuse_existing:
+                existing = _verify_entry_in_index(
+                    output_dir,
+                    index,
+                    key=key,
+                    canonical_id=item.canonical_id,
+                    command=item.command,
+                    schema_version=schema_version,
+                )
+                if existing is not None:
+                    existing_paths = [output_dir / fname for fname in existing["files"]]
+                    existing_resolved = {p.resolve() for p in existing_paths}
+                    for staged in item.staged_files:
+                        try:
+                            if staged.resolve() not in existing_resolved:
+                                staged.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    results.append(
+                        PublishedArtifact(
+                            paths=existing_paths,
+                            payload=copy.deepcopy(existing.get("payload") or {}),
+                            warnings=[str(w) for w in (existing.get("warnings") or [])],
+                            reused_existing=True,
+                        )
+                    )
+                    continue
+
+            final_paths: list[Path] = []
+            if item.preferred_prefix is not None:
+                ext = (item.prefix_ext or (item.staged_files[0].suffix if item.staged_files else "bin")).lstrip(".")
+                chosen_prefix = _allocate_prefix_in_index(
+                    output_dir,
+                    index,
+                    item.preferred_prefix,
+                    canonical_id=item.canonical_id,
+                    cache_key=key,
+                    ext=ext,
+                    file_count=len(item.staged_files),
+                    reserved_names=reserved_names,
+                )
+                for idx in range(1, len(item.staged_files) + 1):
+                    final_paths.append(output_dir / f"{chosen_prefix}_{idx:02d}.{ext}")
+            else:
+                pref_names = item.preferred_names or [p.name for p in item.staged_files]
+                if len(pref_names) != len(item.staged_files):
+                    raise ValueError("preferred_names length must match staged_files length")
+                for pref_name in pref_names:
+                    final_paths.append(
+                        _allocate_path_in_index(
+                            output_dir,
+                            index,
+                            pref_name,
+                            canonical_id=item.canonical_id,
+                            cache_key=key,
+                            reserved_names=reserved_names,
+                        )
+                    )
+
+            file_sizes: dict[str, int] = {}
+            for staged, final_path in zip(item.staged_files, final_paths, strict=True):
+                file_sizes[final_path.name] = _publish_staged_file(staged, final_path)
+
+            rel_names = [p.name for p in final_paths]
+            old_entry = index["entries"].get(key)
+            if isinstance(old_entry, dict):
+                old_files = old_entry.get("files") or []
+                for old_fname in old_files:
+                    if isinstance(old_fname, str) and old_fname not in file_sizes:
+                        old_owner = index["file_owners"].get(old_fname)
+                        if isinstance(old_owner, dict) and old_owner.get("cache_key") == key:
+                            index["file_owners"].pop(old_fname, None)
+
+            payload_obj = (
+                item.payload_builder(final_paths)
+                if item.payload_builder is not None
+                else copy.deepcopy(item.payload or {})
+            )
+            index["entries"][key] = {
+                "schema_version": schema_version,
+                "canonical_id": item.canonical_id,
+                "command": item.command,
+                "params": copy.deepcopy(item.params),
+                "files": rel_names,
+                "file_sizes": file_sizes,
+                "payload": copy.deepcopy(payload_obj),
+                "warnings": list(item.warnings),
+                "updated_at": time.time(),
+            }
+            for fname in rel_names:
+                index["file_owners"][fname] = {
+                    "canonical_id": item.canonical_id,
+                    "cache_key": key,
+                    "schema_version": schema_version,
+                }
+            dirty = True
+            results.append(
+                PublishedArtifact(
+                    paths=final_paths,
+                    payload=payload_obj,
+                    warnings=list(item.warnings),
+                    reused_existing=False,
+                )
+            )
+
+        if dirty:
+            save_warn = _save_artifact_index(output_dir, index)
+            if save_warn:
+                index_warnings.append(save_warn)
+
+    return results, index_warnings
+
+
+def allocate_artifact_path(
+    output_dir: Path,
+    preferred_name: str,
+    *,
+    canonical_id: str,
+    cache_key: str,
+) -> Path:
+    """Allocate a collision-free output path while keeping single-video filenames clean."""
+    with artifact_index_lock(output_dir):
+        index = _load_artifact_index(output_dir)
+        return _allocate_path_in_index(
+            output_dir,
+            index,
+            preferred_name,
+            canonical_id=canonical_id,
+            cache_key=cache_key,
+        )
+
+
+def allocate_artifact_prefix(
+    output_dir: Path,
+    preferred_prefix: str,
+    *,
+    canonical_id: str,
+    cache_key: str,
+    ext: str,
+) -> str:
+    """Allocate a collision-free multi-file prefix (e.g. contact sheets) in `output_dir`."""
+    with artifact_index_lock(output_dir):
+        index = _load_artifact_index(output_dir)
+        return _allocate_prefix_in_index(
+            output_dir,
+            index,
+            preferred_prefix,
+            canonical_id=canonical_id,
+            cache_key=cache_key,
+            ext=ext,
+        )
+
+
+def lookup_artifact_cache(
+    output_dir: Path,
+    *,
+    canonical_id: str,
+    command: str,
+    params: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return verified cached artifact record matching current schema, source, command, and params."""
+    return lookup_artifact_cache_batch(output_dir, [(canonical_id, command, params)])[0]
 
 
 def store_artifact_cache(
@@ -442,26 +906,34 @@ def store_artifact_cache(
     files: list[Path],
     payload: dict[str, Any],
     warnings: list[str] | None = None,
-) -> None:
+) -> str | None:
     """Persist an artifact cache contract record and file ownership mapping atomically."""
     schema_version = CACHE_SCHEMA_VERSION
     key = build_artifact_cache_key(canonical_id, command, params, schema_version=schema_version)
-    index = _load_artifact_index(output_dir)
-    rel_names = [f.name for f in files]
-    index["entries"][key] = {
-        "schema_version": schema_version,
-        "canonical_id": canonical_id,
-        "command": command,
-        "params": copy.deepcopy(params),
-        "files": rel_names,
-        "payload": copy.deepcopy(payload),
-        "warnings": list(warnings or []),
-        "updated_at": time.time(),
-    }
-    for fname in rel_names:
-        index["file_owners"][fname] = {
-            "canonical_id": canonical_id,
-            "cache_key": key,
+    with artifact_index_lock(output_dir):
+        index = _load_artifact_index(output_dir)
+        rel_names = [f.name for f in files]
+        file_sizes: dict[str, int] = {}
+        for f in files:
+            try:
+                file_sizes[f.name] = f.stat().st_size
+            except OSError:
+                file_sizes[f.name] = 0
+        index["entries"][key] = {
             "schema_version": schema_version,
+            "canonical_id": canonical_id,
+            "command": command,
+            "params": copy.deepcopy(params),
+            "files": rel_names,
+            "file_sizes": file_sizes,
+            "payload": copy.deepcopy(payload),
+            "warnings": list(warnings or []),
+            "updated_at": time.time(),
         }
-    _save_artifact_index(output_dir, index)
+        for fname in rel_names:
+            index["file_owners"][fname] = {
+                "canonical_id": canonical_id,
+                "cache_key": key,
+                "schema_version": schema_version,
+            }
+        return _save_artifact_index(output_dir, index)

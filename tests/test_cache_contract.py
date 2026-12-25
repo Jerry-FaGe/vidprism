@@ -20,8 +20,10 @@ from PIL import Image
 
 import vidprism
 from vidprism import cache
+from vidprism.cache import index as cache_index
+from vidprism.cache import keys
 from vidprism.cli import cli
-from vidprism.pipelines import frames, info, listen, watch
+from vidprism.pipelines import info
 
 
 def _invoke(src: Path, cmd: str, *args: str, out: Path | None = None, code: int = 0) -> dict[str, Any]:
@@ -99,10 +101,7 @@ def test_schema_bump_invalidates_all_artifacts_even_after_info(
     assert not _is_cached(_invoke(src, cmd, *args))
     assert _is_cached(_invoke(src, cmd, *args))
 
-    new_version = cache.CACHE_SCHEMA_VERSION + 1
-    for module in (cache, frames, listen, watch):
-        if hasattr(module, "CACHE_SCHEMA_VERSION"):
-            monkeypatch.setattr(module, "CACHE_SCHEMA_VERSION", new_version)
+    monkeypatch.setattr(keys, "CACHE_SCHEMA_VERSION", keys.CACHE_SCHEMA_VERSION + 1)
 
     _invoke(src, "info")
     assert not _is_cached(_invoke(src, cmd, *args))
@@ -239,8 +238,8 @@ def test_cache_index_save_failure_emits_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        cache,
-        "_save_artifact_index",
+        cache_index,
+        "save_index",
         lambda output_dir, index: "Failed to persist cache index (.vidprism_cache.json): simulated error",
     )
     res = _invoke(sample_multiscene_mp4, "frames", "--at", "1", "--format", "png", out=tmp_path / "ro")
@@ -383,8 +382,8 @@ def test_batch_frame_index_uses_constant_index_io(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     counts = {"load": 0, "save": 0}
-    orig_load = cache._load_artifact_index
-    orig_save = cache._save_artifact_index
+    orig_load = cache_index.load_index
+    orig_save = cache_index.save_index
 
     def counted_load(output_dir: Path) -> dict[str, Any]:
         counts["load"] += 1
@@ -394,8 +393,8 @@ def test_batch_frame_index_uses_constant_index_io(
         counts["save"] += 1
         return orig_save(output_dir, index)
 
-    monkeypatch.setattr(cache, "_load_artifact_index", counted_load)
-    monkeypatch.setattr(cache, "_save_artifact_index", counted_save)
+    monkeypatch.setattr(cache_index, "load_index", counted_load)
+    monkeypatch.setattr(cache_index, "save_index", counted_save)
 
     batch_arg = ",".join(str(i) for i in range(40))
     out_dir = tmp_path / "batch40"

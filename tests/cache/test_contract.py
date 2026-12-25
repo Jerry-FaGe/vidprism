@@ -1,4 +1,4 @@
-"""Cache contract checks."""
+"""Cache identity, output fidelity and guardrails across media commands."""
 
 from __future__ import annotations
 

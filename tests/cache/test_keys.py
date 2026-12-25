@@ -1,4 +1,4 @@
-"""Cache keys checks."""
+"""Millisecond-accurate clip tags shared by media commands."""
 
 from __future__ import annotations
 

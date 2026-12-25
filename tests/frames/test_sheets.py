@@ -1,4 +1,4 @@
-"""Frames sheets checks."""
+"""Contact sheet layout, labels and range boundaries."""
 
 from __future__ import annotations
 

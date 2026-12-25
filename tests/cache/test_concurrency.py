@@ -1,4 +1,4 @@
-"""Cache concurrency checks."""
+"""Concurrent CLI processes sharing a single output directory."""
 
 from __future__ import annotations
 

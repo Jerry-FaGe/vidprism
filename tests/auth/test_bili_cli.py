@@ -1,4 +1,4 @@
-"""Auth bili cli checks."""
+"""Credential selection, sync policy and bilibili-cli detection."""
 
 from __future__ import annotations
 

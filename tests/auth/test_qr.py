@@ -1,4 +1,4 @@
-"""Auth qr checks."""
+"""QR sign-in through the service, poll command and interactive terminal."""
 
 from __future__ import annotations
 

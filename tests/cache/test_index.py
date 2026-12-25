@@ -1,4 +1,4 @@
-"""Cache index checks."""
+"""Index ownership, file size checks, write failures and batch I/O."""
 
 from __future__ import annotations
 

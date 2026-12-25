@@ -1,4 +1,4 @@
-"""Frames extraction checks."""
+"""FFmpeg availability and bounded decoding for dense frame requests."""
 
 from __future__ import annotations
 

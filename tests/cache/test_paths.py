@@ -1,4 +1,4 @@
-"""Cache paths checks."""
+"""Discovery of complete source downloads."""
 
 from __future__ import annotations
 

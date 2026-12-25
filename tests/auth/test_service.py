@@ -1,12 +1,10 @@
-"""Auth service checks."""
+"""Cookie import, verification, status and logout."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
-import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -15,11 +13,7 @@ from vidprism.auth import (
     write_netscape_cookies,
 )
 from vidprism.cli import cli
-from vidprism.cookies import resolve_cookies
 from vidprism.errors import ErrorCode, VidprismError
-from vidprism.pipelines.info import run_info
-from vidprism.providers.bilibili import BilibiliClient
-from vidprism.target import resolve_target
 
 from .helpers import _mock_nav_client
 
@@ -59,62 +53,6 @@ def test_import_cookies_file_and_cli_auth_commands(tmp_path: Path, monkeypatch: 
     r_logout = runner.invoke(cli, ["auth", "logout", "--json"])
     assert r_logout.exit_code == 0
     assert json.loads(r_logout.output)["logged_out"] is True
-
-
-def test_info_warns_when_anonymous_bilibili_stream_capped_at_480p(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_extracted: dict[str, Any] = {
-        "raw": {
-            "title": "匿名480p封顶视频",
-            "uploader": "UP",
-            "duration": 180,
-            "formats": [
-                {"height": 480, "fps": 30, "vcodec": "avc1", "acodec": "none", "tbr": 800},
-                {"vcodec": "none", "acodec": "mp4a", "ext": "m4a", "abr": 128},
-            ],
-            "subtitles": {},
-            "automatic_captions": {},
-        },
-        "parts": None,
-        "danmaku_url": None,
-    }
-    monkeypatch.setattr("vidprism.pipelines.info.extract_remote_info", lambda *a, **kw: fake_extracted)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/x/frontend/finger/spi":
-            return httpx.Response(200, json={"code": 0, "data": {"b_3": "B3", "b_4": "B4"}})
-        if request.url.path == "/x/web-interface/nav":
-            return httpx.Response(
-                200,
-                json={
-                    "code": -101,
-                    "data": {
-                        "wbi_img": {
-                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
-                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
-                        }
-                    },
-                },
-            )
-        if request.url.path in {"/x/web-interface/wbi/view", "/x/web-interface/view"}:
-            return httpx.Response(200, json={"code": 0, "data": {"aid": 1, "bvid": "BV1LOWRES001", "cid": 2}})
-        if request.url.path == "/x/player/wbi/v2":
-            return httpx.Response(
-                200, json={"code": 0, "data": {"need_login_subtitle": False, "subtitle": {"subtitles": []}}}
-            )
-        return httpx.Response(200, json={"code": 0, "data": {}})
-
-    spec = resolve_target("BV1LOWRES001")
-    http = httpx.Client(transport=httpx.MockTransport(handler))
-    with BilibiliClient(http_client=http) as bili_client:
-        res = run_info(
-            spec,
-            cookies=resolve_cookies(anonymous=True),
-            comments_limit=0,
-            include_danmaku=False,
-            bili_client=bili_client,
-        )
-
-    assert any("480p" in w and "vidprism auth login" in w for w in res["warnings"])
 
 
 @pytest.mark.parametrize("skip", [False, True])

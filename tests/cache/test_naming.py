@@ -1,4 +1,4 @@
-"""Cache naming checks."""
+"""Ownership of user files and same-language subtitles in shared directories."""
 
 from __future__ import annotations
 

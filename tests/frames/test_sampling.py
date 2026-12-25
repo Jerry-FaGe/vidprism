@@ -1,4 +1,4 @@
-"""Frames sampling checks."""
+"""Scene, fixed-interval and inclusive frame-range sampling."""
 
 from __future__ import annotations
 

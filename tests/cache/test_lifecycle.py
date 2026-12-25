@@ -1,4 +1,4 @@
-"""Cache lifecycle checks."""
+"""Cache age filtering, cleanup failures and concurrent removal."""
 
 from __future__ import annotations
 

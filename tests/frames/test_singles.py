@@ -1,4 +1,4 @@
-"""Frames singles checks."""
+"""Single-frame requests by timestamp and index, including cache hits."""
 
 from __future__ import annotations
 

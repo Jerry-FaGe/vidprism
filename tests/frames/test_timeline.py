@@ -1,4 +1,4 @@
-"""Frames timeline checks."""
+"""Playback timestamps for remote clips, nonzero PTS and transport streams."""
 
 from __future__ import annotations
 

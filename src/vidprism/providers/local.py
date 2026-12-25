@@ -16,7 +16,16 @@ def inspect_local_media(path: Path, tools: MediaTools) -> dict[str, Any]:
     degraded: list[DegradedItem] = []
     warnings: list[str] = []
 
-    if not probe.probed:
+    if not probe.probed and (tools.ffmpeg_available or tools.ffprobe_available):
+        degraded.append(
+            DegradedItem(
+                component="ffmpeg",
+                code=ErrorCode.MEDIA_PROBE_FAILED,
+                message="Could not identify media streams. Audio and video availability are unknown.",
+                fallback="Check the input file and try probing with ffprobe.",
+            )
+        )
+    elif not probe.probed:
         degraded.append(
             DegradedItem(
                 component="ffmpeg",

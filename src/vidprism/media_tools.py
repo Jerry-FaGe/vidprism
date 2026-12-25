@@ -224,6 +224,8 @@ def _probe_with_ffprobe(path: Path, ffprobe_path: str, size_bytes: int) -> Media
 
     fmt = data.get("format") or {}
     streams = data.get("streams") or []
+    if not streams:
+        return None
 
     duration_sec: float | None = None
     try:
@@ -324,6 +326,9 @@ def parse_ffmpeg_probe_stderr(stderr: str, size_bytes: int) -> MediaProbe:
             if lang not in probe.subtitle_languages:
                 probe.subtitle_languages.append(lang)
 
+    # The probe command normally exits nonzero even for a valid input with no output.
+    # Recognized streams distinguish a successful probe from diagnostic text alone.
+    probe.probed = probe.has_video or probe.has_audio or probe.has_embedded_subtitles
     return probe
 
 

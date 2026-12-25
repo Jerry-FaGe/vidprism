@@ -71,3 +71,55 @@ def test_probe_media_without_ffprobe_uses_ffmpeg_fallback(sample_multiscene_mp4:
     assert probe.width == 640
     assert probe.height == 360
     assert probe.duration_sec is not None and 11.5 <= probe.duration_sec <= 12.5
+
+
+@pytest.mark.parametrize(
+    ("text", "fps", "channels"),
+    [
+        (
+            "Stream #0:0: Video: hevc (Main), yuv420p, 1280x720, 23.98 fps, 24 tbr, 1k tbn\n"
+            "Stream #0:1: Audio: aac, 48000 Hz, 5.1(side), fltp, 224 kb/s",
+            23.98,
+            6,
+        ),
+        (
+            "Stream #0:0[0x100](eng): Video: mpeg2video, yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 50 tbr, 90k tbn\n"
+            "Stream #0:1[0x101](eng): Audio: mp2, 48000 Hz, mono, s16p, 128 kb/s",
+            50,
+            1,
+        ),
+    ],
+)
+def test_ffmpeg_fallback_stream_variants(text: str, fps: float, channels: int) -> None:
+    probe = parse_ffmpeg_probe_stderr("Duration: N/A, bitrate: N/A\n" + text, size_bytes=180)
+    assert probe.probed and probe.duration_sec is None
+    assert probe.fps == pytest.approx(fps)
+    assert probe.resolution == "1280x720" and probe.audio_channels == channels
+
+
+def test_ffmpeg_fallback_preserves_audio_only_with_cover_art() -> None:
+    probe = parse_ffmpeg_probe_stderr(
+        "Stream #0:0: Video: mjpeg, yuvj420p, 600x600, 90k tbr (attached pic)\n"
+        "Stream #0:1: Audio: flac, 44100 Hz, stereo, s16",
+        size_bytes=180,
+    )
+    assert probe.probed and probe.has_audio and not probe.has_video
+    assert probe.width is None and probe.fps is None
+
+
+def test_ffmpeg_unrecognized_input_reports_unknown_streams(tmp_path: Path) -> None:
+    from vidprism.models import CookieConfig
+    from vidprism.pipelines.info import run_info
+    from vidprism.target import resolve_target
+
+    ffmpeg = detect_media_tools()
+    if not ffmpeg.ffmpeg_available:
+        pytest.skip("requires ffmpeg for probing an unreadable input")
+    tools = MediaTools(ffmpeg.ffmpeg_path, None, ffmpeg.ffmpeg_source)
+    path = tmp_path / "invalid.mp4"
+    path.write_bytes(b"invalid data")
+    data = run_info(resolve_target(str(path)), cookies=CookieConfig(), tools=tools)
+    assert data["status"] == "partial"
+    assert data["metadata"]["has_audio"] is None and data["metadata"]["has_video"] is None
+    assert data["degraded"][0]["code"] == "MEDIA_PROBE_FAILED"
+    assert "install_hint" not in data["degraded"][0]

@@ -19,6 +19,7 @@ class ExitCode(IntEnum):
 class ErrorCode:
     """Stable machine-readable error and degradation codes."""
 
+    MEDIA_PROBE_FAILED = "MEDIA_PROBE_FAILED"
     FFMPEG_MISSING = "FFMPEG_MISSING"
     AUTH_REQUIRED = "AUTH_REQUIRED"
     RATE_LIMITED = "RATE_LIMITED"

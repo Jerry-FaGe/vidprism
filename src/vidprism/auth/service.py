@@ -43,6 +43,21 @@ def finalize_bilibili_login(
 ) -> dict[str, Any]:
     """Validate, persist to managed cookies.txt, apply bilibili-cli sync policy, and clean QR PNG."""
     verify = verification.verify_bilibili_cookies(cookies, http_client=http_client)
+    return _persist_login(
+        cookies, verify, ac_time_value=ac_time_value, sync_policy=sync_policy, qr_key=qr_key, env=env
+    )
+
+
+def _persist_login(
+    cookies: Mapping[str, str],
+    account: Mapping[str, Any],
+    *,
+    sync_policy: SyncPolicy,
+    env: Mapping[str, str] | None,
+    ac_time_value: str = "",
+    qr_key: str | None = None,
+) -> dict[str, Any]:
+    """Persist a completed login using the caller's verification result, if any."""
     saved_path = save_managed_auth(cookies, ac_time_value=ac_time_value, env=env)
 
     # Clean up temporary QR PNG if present.
@@ -62,10 +77,10 @@ def finalize_bilibili_login(
         "source": "managed",
         "saved_path": str(saved_path),
         "account": {
-            "uid": verify.get("uid"),
-            "uname": verify.get("uname"),
-            "vip": verify.get("vip"),
-            "verified": verify.get("valid"),
+            "uid": account.get("uid"),
+            "uname": account.get("uname"),
+            "vip": account.get("vip"),
+            "verified": account.get("valid"),
         },
         "bili_cli_sync": sync_res,
     }
@@ -110,6 +125,7 @@ def import_cookies_from_file(
             fallback="Ensure you exported cookies while logged in to bilibili.com, or use `vidprism auth login`.",
         )
 
+    check: dict[str, Any] = {}
     if verify:
         check = verification.verify_bilibili_cookies(cookies, http_client=http_client)
         if check.get("valid") is False:
@@ -121,12 +137,7 @@ def import_cookies_from_file(
                 fallback="Re-export fresh cookies or use `vidprism auth login` to scan QR.",
             )
 
-    return finalize_bilibili_login(
-        cookies,
-        sync_policy=sync_policy,
-        http_client=http_client,
-        env=env,
-    )
+    return _persist_login(cookies, check, sync_policy=sync_policy, env=env)
 
 
 def sync_managed_to_bili_cli(

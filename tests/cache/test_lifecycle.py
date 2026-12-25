@@ -6,6 +6,8 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from vidprism.cache import (
     CACHE_SCHEMA_VERSION,
     clean_cache,
@@ -55,3 +57,47 @@ def test_cache_lifecycle_and_clean_filters(isolated_cache_dir: Path) -> None:
     assert res_all["removed_count"] == 1
     assert res_all["remaining_count"] == 0
     assert not d_new.exists()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_clean_reports_locked_entries_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_cache_dir: Path,
+    mixed: bool,
+) -> None:
+    from click.testing import CliRunner
+
+    from vidprism.cache import lifecycle
+    from vidprism.cli import cli
+
+    locked = get_video_cache_dir("local_busy")
+    (locked / "keep.bin").write_bytes(bytes(1024 * 1024))
+    (locked / "removed.bin").write_bytes(bytes(1024 * 1024))
+    if mixed:
+        (get_video_cache_dir("local_ready") / "other.bin").write_bytes(bytes(1024 * 1024))
+    remove = lifecycle.shutil.rmtree
+
+    def fail_busy(path: Path, *args, **kwargs) -> None:
+        if path == locked:
+            (locked / "removed.bin").unlink()
+            if not kwargs.get("ignore_errors"):
+                raise PermissionError("file in use")
+            return
+        remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle.shutil, "rmtree", fail_busy)
+    preview = clean_cache(dry_run=True)
+    assert preview["removed_count"] == 1 + int(mixed)
+    assert (locked / "removed.bin").exists()
+    result = CliRunner().invoke(cli, ["clean", "--json"])
+    data = json.loads(result.output)
+    assert data["status"] == ("partial" if mixed else "error")
+    assert result.exit_code == (0 if mixed else 4)
+    assert data["failed_count"] == 1 and data["remaining_count"] == 1
+    assert data["removed_count"] == int(mixed)
+    assert data["remaining_mb"] == 1 and data["freed_mb"] == 1 + int(mixed)
+    assert data["entries"][0]["action"] == "failed"
+    assert data["degraded"][0]["code"] == "CACHE_CLEAN_FAILED"
+    assert "file in use" in data["entries"][0]["error"]
+    assert (locked / "keep.bin").exists()
+    assert not (isolated_cache_dir / "local_ready").exists()

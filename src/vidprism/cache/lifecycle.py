@@ -107,6 +107,7 @@ def clean_cache(
     now = time.time()
     entries = list_cache_entries(root)
 
+    failed_count = 0
     removed_count = 0
     freed_bytes = 0
     remaining_count = 0
@@ -122,28 +123,43 @@ def clean_cache(
             if age < older_than_days:
                 matched = False
 
-        if matched:
-            action = "would_delete" if dry_run else "deleted"
-            if not dry_run:
-                shutil.rmtree(entry.path, ignore_errors=True)
-            removed_count += 1
-            freed_bytes += entry.size_bytes
-            report_entries.append(
-                {
-                    "canonical_id": entry.canonical_id,
-                    "size_mb": entry.size_mb,
-                    "age_days": entry.age_days(now),
-                    "action": action,
-                }
-            )
-        else:
+        if not matched:
             remaining_count += 1
             remaining_bytes += entry.size_bytes
+            continue
+
+        detail: dict[str, Any] = {
+            "canonical_id": entry.canonical_id,
+            "size_mb": entry.size_mb,
+            "age_days": entry.age_days(now),
+            "action": "would_delete" if dry_run else "deleted",
+        }
+        report_entries.append(detail)
+        if not dry_run:
+            try:
+                shutil.rmtree(entry.path)
+            except OSError as exc:
+                # A locked file can stop rmtree after it has already removed other files.
+                detail.update(action="failed", error=str(exc))
+                failed_count += 1
+                try:
+                    residual, _ = _dir_size_and_mtime(entry.path)
+                except FileNotFoundError:
+                    continue  # Another process already removed the directory.
+                except OSError:
+                    residual = entry.size_bytes  # Could not verify any freed space.
+                remaining_count += 1
+                remaining_bytes += residual
+                freed_bytes += max(0, entry.size_bytes - residual)
+                continue
+        removed_count += 1
+        freed_bytes += entry.size_bytes
 
     return {
         "cache_root": str(root),
         "dry_run": dry_run,
         "removed_count": removed_count,
+        "failed_count": failed_count,
         "freed_mb": round(freed_bytes / (1024 * 1024), 2),
         "remaining_count": remaining_count,
         "remaining_mb": round(remaining_bytes / (1024 * 1024), 2),

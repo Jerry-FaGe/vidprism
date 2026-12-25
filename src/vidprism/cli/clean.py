@@ -7,6 +7,7 @@ from typing import Any
 import click
 
 from ..cache import clean_cache, get_cache_root
+from ..errors import ErrorCode, VidprismError
 from ..models import build_envelope
 from ..target import resolve_target
 from .common import common_output_options, run_structured
@@ -57,4 +58,15 @@ def clean_cmd(
         older_than_days=older_than_days,
         dry_run=dry_run,
     )
+    if report["failed_count"]:
+        error = VidprismError(
+            f"Failed to remove {report['failed_count']} cache entries. See entries for details.",
+            code=ErrorCode.CACHE_CLEAN_FAILED,
+            component="clean",
+            fallback="Close programs using the files, check permissions and retry.",
+            extra=report,
+        )
+        if not report["removed_count"]:
+            raise error
+        return build_envelope("clean", status="partial", payload=report, degraded=[error.to_degraded()])
     return build_envelope("clean", status="ok", payload=report)

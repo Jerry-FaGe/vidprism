@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from ..cache import (
-    allocate_artifact_path,
-    build_artifact_cache_key,
+    ArtifactPublishItem,
     clip_cache_tag,
     find_cached_source,
     get_video_cache_dir,
     lookup_artifact_cache,
+    publish_artifact_batch,
     resolve_output_dir,
-    store_artifact_cache,
     touch_cache_meta,
 )
 from ..errors import ErrorCode, ExitCode, VidprismError, make_ffmpeg_missing_error
@@ -76,6 +76,57 @@ def _build_artifact_dict(
     }
 
 
+def _compute_effective_duration(
+    clip_range: ClipRange | None,
+    source_duration: float | None,
+    delivered_duration: float | None = None,
+) -> float | None:
+    """Compute canonical planned duration (rounded to ms) used consistently by guardrail checks."""
+    if clip_range is not None:
+        if clip_range.end_sec is not None:
+            effective_end = (
+                min(clip_range.end_sec, source_duration)
+                if source_duration is not None
+                else clip_range.end_sec
+            )
+            return round(max(0.0, effective_end - clip_range.start_sec), 3)
+        if source_duration is not None:
+            return round(max(0.0, source_duration - clip_range.start_sec), 3)
+        return round(delivered_duration, 3) if delivered_duration is not None else None
+    if source_duration is not None:
+        return round(source_duration, 3)
+    return round(delivered_duration, 3) if delivered_duration is not None else None
+
+
+def _enforce_duration_guardrail(
+    effective_dur: float | None,
+    *,
+    max_duration_sec: float,
+    allow_long: bool,
+    source: Any,
+) -> None:
+    if allow_long or effective_dur is None:
+        return
+    if round(effective_dur, 3) > round(max_duration_sec, 3):
+        raise VidprismError(
+            f"Video duration ({format_hms(effective_dur)}) exceeds the {format_hms(max_duration_sec)} watch guardrail.",
+            code=ErrorCode.LONG_VIDEO_GUARDRAIL,
+            component="guardrail",
+            exit_code=ExitCode.RUNTIME_ERROR,
+            fallback=(
+                "Narrow with --start/--end (e.g. --start 00:00 --end 10:00), "
+                "use `vidprism listen` or `vidprism frames` to skim first, "
+                "or pass --allow-long to override."
+            ),
+            extra={
+                "source": source,
+                "duration_sec": round(effective_dur, 3),
+                "duration_hms": format_hms(effective_dur),
+                "max_duration_sec": max_duration_sec,
+            },
+        )
+
+
 def _transcode_size_capped(
     src_path: Path,
     out_path: Path,
@@ -130,7 +181,7 @@ def _transcode_size_capped(
             args.extend(["-ss", f"{clip_range.start_sec:.3f}"])
         args.extend(["-i", str(src_path)])
         if clip_range is not None and not range_already_applied and clip_range.end_sec is not None:
-            span = max(0.1, clip_range.end_sec - clip_range.start_sec)
+            span = max(0.001, clip_range.end_sec - clip_range.start_sec)
             args.extend(["-t", f"{span:.3f}"])
 
         args.extend(
@@ -204,6 +255,7 @@ def run_watch(
             exit_code=ExitCode.USAGE,
         )
     _validate_clip(clip_range)
+    effective_max_mb = round(float(max_mb), 3)
 
     resolved_tools = detect_media_tools() if tools is None else tools
     cache_dir = get_video_cache_dir(target.source.canonical_id, create=True)
@@ -212,14 +264,13 @@ def run_watch(
 
     warnings: list[str] = list(target.warnings)
     c_tag = clip_cache_tag(clip_range)
-    mb_tag = f"{max_mb:g}".replace(".", "p")
+    mb_tag = f"{effective_max_mb:g}".replace(".", "p")
     cache_params: dict[str, Any] = {
-        "max_mb": round(max_mb, 3),
+        "max_mb": effective_max_mb,
         "max_height": max_height,
         "max_fps": max_fps,
         "clip": c_tag,
     }
-    cache_key = build_artifact_cache_key(target.source.canonical_id, "watch", cache_params)
 
     # 1. Cache hit check (contract-verified, audio-checked, and duration-guardrail enforced).
     silent_marker = cache_dir / "source" / _SILENT_MARKER
@@ -236,7 +287,7 @@ def run_watch(
     if cached_entry is not None:
         cached_path = output_dir / cached_entry["files"][0]
         cached_mb = cached_path.stat().st_size / (1024 * 1024)
-        if cached_mb <= max_mb * 1.02:
+        if cached_mb <= effective_max_mb * 1.02:
             cached_probe = probe_media(cached_path, tools=resolved_tools)
             cached_audio_ok = (
                 target.source.kind == "local"
@@ -245,38 +296,32 @@ def run_watch(
                 or silent_marker.is_file()
             )
             if cached_audio_ok:
-                cached_dur = cached_probe.duration_sec
-                if cached_dur is None and clip_range is not None:
-                    cached_dur = clip_range.duration(None)
-                if not allow_long and cached_dur is not None and cached_dur > max_duration_sec:
-                    raise VidprismError(
-                        f"Video duration ({format_hms(cached_dur)}) exceeds the {format_hms(max_duration_sec)} watch guardrail.",
-                        code=ErrorCode.LONG_VIDEO_GUARDRAIL,
-                        component="guardrail",
-                        exit_code=ExitCode.RUNTIME_ERROR,
-                        fallback=(
-                            "Narrow with --start/--end (e.g. --start 00:00 --end 10:00), "
-                            "use `vidprism listen` or `vidprism frames` to skim first, "
-                            "or pass --allow-long to override."
-                        ),
-                        extra={
-                            "source": target.source,
-                            "duration_sec": round(cached_dur, 2),
-                            "duration_hms": format_hms(cached_dur),
-                            "max_duration_sec": max_duration_sec,
-                        },
-                    )
+                cached_payload = cached_entry.get("payload") or {}
+                stored_eff_dur = cached_payload.get("effective_duration_sec")
+                cached_eff_dur = (
+                    float(stored_eff_dur)
+                    if isinstance(stored_eff_dur, (int, float))
+                    else _compute_effective_duration(clip_range, None, cached_probe.duration_sec)
+                )
+                _enforce_duration_guardrail(
+                    cached_eff_dur,
+                    max_duration_sec=max_duration_sec,
+                    allow_long=allow_long,
+                    source=target.source,
+                )
+                cached_art = cached_payload.get("artifact") or {}
+                was_transcoded = bool(cached_art.get("transcoded", False))
                 artifact = _build_artifact_dict(
                     cached_path,
-                    max_mb=max_mb,
+                    max_mb=effective_max_mb,
                     clip_range=clip_range,
-                    transcoded=False,
+                    transcoded=was_transcoded,
                     cached=True,
                     tools=resolved_tools,
                 )
-                if artifact["size_mb"] > max_mb:
+                if artifact["size_mb"] > effective_max_mb:
                     warnings.append(
-                        f"Final output ({artifact['size_mb']} MB) slightly exceeded --max-mb {max_mb}; "
+                        f"Final output ({artifact['size_mb']} MB) slightly exceeded --max-mb {effective_max_mb}; "
                         "consider narrowing with --start/--end or lowering --max-height."
                     )
                 return build_envelope(
@@ -288,12 +333,6 @@ def run_watch(
                 )
 
     preferred_name = f"watch_h{max_height}_fps{max_fps}_mb{mb_tag}_{c_tag}.mp4"
-    out_path = allocate_artifact_path(
-        output_dir,
-        preferred_name,
-        canonical_id=target.source.canonical_id,
-        cache_key=cache_key,
-    )
 
     # 2. Acquire source & enforce long-video guardrail before heavy work.
     range_already_applied = False
@@ -348,25 +387,13 @@ def run_watch(
                         isinstance(f, dict) and f.get("acodec") not in (None, "none") for f in formats
                     )
 
-                eff_dur = clip_range.duration(known_total_duration) if clip_range else known_total_duration
-                if not allow_long and eff_dur is not None and eff_dur > max_duration_sec:
-                    raise VidprismError(
-                        f"Video duration ({format_hms(eff_dur)}) exceeds the {format_hms(max_duration_sec)} watch guardrail.",
-                        code=ErrorCode.LONG_VIDEO_GUARDRAIL,
-                        component="guardrail",
-                        exit_code=ExitCode.RUNTIME_ERROR,
-                        fallback=(
-                            "Narrow with --start/--end (e.g. --start 00:00 --end 10:00), "
-                            "use `vidprism listen` or `vidprism frames` to skim first, "
-                            "or pass --allow-long to override."
-                        ),
-                        extra={
-                            "source": target.source,
-                            "duration_sec": round(eff_dur, 2),
-                            "duration_hms": format_hms(eff_dur),
-                            "max_duration_sec": max_duration_sec,
-                        },
-                    )
+                eff_dur = _compute_effective_duration(clip_range, known_total_duration)
+                _enforce_duration_guardrail(
+                    eff_dur,
+                    max_duration_sec=max_duration_sec,
+                    allow_long=allow_long,
+                    source=target.source,
+                )
 
             dl_prefix = f"clip_{c_tag}_h{max_height}" if clip_range is not None else f"video_h{max_height}"
             try:
@@ -393,7 +420,7 @@ def run_watch(
                     ) from None
                 raise
             src_probe = probe_media(src_path, tools=resolved_tools)
-            if known_total_duration is None:
+            if known_total_duration is None and not range_already_applied:
                 known_total_duration = src_probe.duration_sec
 
             # Verify downloaded remote video actually carries audio when remote streams have audio.
@@ -415,34 +442,22 @@ def run_watch(
                         extra={"source": target.source},
                     )
 
-    # Guardrail check for local files or already-cached raw sources.
-    effective_dur = (
-        clip_range.duration(known_total_duration)
-        if (clip_range is not None and not range_already_applied)
-        else known_total_duration
+    # Guardrail check using unified planned/effective duration (never mixes full duration with trimmed clip).
+    effective_dur = _compute_effective_duration(
+        clip_range,
+        known_total_duration,
+        src_probe.duration_sec,
     )
-    if not allow_long and effective_dur is not None and effective_dur > max_duration_sec:
-        raise VidprismError(
-            f"Video duration ({format_hms(effective_dur)}) exceeds the {format_hms(max_duration_sec)} watch guardrail.",
-            code=ErrorCode.LONG_VIDEO_GUARDRAIL,
-            component="guardrail",
-            exit_code=ExitCode.RUNTIME_ERROR,
-            fallback=(
-                "Narrow with --start/--end (e.g. --start 00:00 --end 10:00), "
-                "use `vidprism listen` or `vidprism frames` to skim first, "
-                "or pass --allow-long to override."
-            ),
-            extra={
-                "source": target.source,
-                "duration_sec": round(effective_dur, 2),
-                "duration_hms": format_hms(effective_dur),
-                "max_duration_sec": max_duration_sec,
-            },
-        )
+    _enforce_duration_guardrail(
+        effective_dur,
+        max_duration_sec=max_duration_sec,
+        allow_long=allow_long,
+        source=target.source,
+    )
 
-    # 3. Fast path vs budgeted transcode.
+    # 3. Fast path vs budgeted transcode into isolated staging dir, then publish atomically under lock.
     needs_trim = clip_range is not None and not range_already_applied
-    within_size = src_probe.size_mb <= max_mb
+    within_size = src_probe.size_mb <= effective_max_mb
     within_height = src_probe.height is None or src_probe.height <= max_height
     within_fps = src_probe.fps is None or src_probe.fps <= max_fps + 0.5
     is_mp4_compatible = (
@@ -451,64 +466,83 @@ def run_watch(
         and (src_probe.audio_codec in {None, "aac"})
     )
 
-    if not needs_trim and within_size and within_height and within_fps and is_mp4_compatible:
-        if resolved_tools.ffmpeg_available:
-            tmp_copy = out_path.with_suffix(".tmp.mp4")
-            run_ffmpeg(
-                ["-y", "-i", str(src_path), "-c", "copy", "-movflags", "+faststart", str(tmp_copy)],
-                resolved_tools,
-                command="watch",
-                reason="MP4 faststart remux",
-                timeout=180.0,
-            )
-            tmp_copy.replace(out_path)
+    with tempfile.TemporaryDirectory(prefix="vidprism_watch_") as tmp_dir_str:
+        staged_mp4 = Path(tmp_dir_str) / "staged.mp4"
+        if not needs_trim and within_size and within_height and within_fps and is_mp4_compatible:
+            if resolved_tools.ffmpeg_available:
+                run_ffmpeg(
+                    ["-y", "-i", str(src_path), "-c", "copy", "-movflags", "+faststart", str(staged_mp4)],
+                    resolved_tools,
+                    command="watch",
+                    reason="MP4 faststart remux",
+                    timeout=180.0,
+                )
+            else:
+                shutil.copy2(src_path, staged_mp4)
+            transcoded = False
         else:
-            shutil.copy2(src_path, out_path)
-        transcoded = False
-    else:
-        if not resolved_tools.ffmpeg_available:
-            reason = (
-                "Video clipping (--start/--end)"
-                if needs_trim
-                else f"Transcoding video ({src_probe.size_mb} MB) to fit within {max_mb} MB / {max_height}p"
+            if not resolved_tools.ffmpeg_available:
+                reason = (
+                    "Video clipping (--start/--end)"
+                    if needs_trim
+                    else f"Transcoding video ({src_probe.size_mb} MB) to fit within {effective_max_mb} MB / {max_height}p"
+                )
+                raise make_ffmpeg_missing_error("watch", reason)
+
+            _transcode_size_capped(
+                src_path,
+                staged_mp4,
+                tools=resolved_tools,
+                max_mb=effective_max_mb,
+                max_height=max_height,
+                max_fps=max_fps,
+                clip_range=clip_range,
+                range_already_applied=range_already_applied,
+                src_duration=src_probe.duration_sec or known_total_duration,
+                src_height=src_probe.height,
+                src_fps=src_probe.fps,
+                has_audio=src_probe.has_audio if src_probe.probed else True,
             )
-            raise make_ffmpeg_missing_error("watch", reason)
+            transcoded = True
 
-        _transcode_size_capped(
-            src_path,
-            out_path,
-            tools=resolved_tools,
-            max_mb=max_mb,
-            max_height=max_height,
-            max_fps=max_fps,
-            clip_range=clip_range,
-            range_already_applied=range_already_applied,
-            src_duration=src_probe.duration_sec or known_total_duration,
-            src_height=src_probe.height,
-            src_fps=src_probe.fps,
-            has_audio=src_probe.has_audio if src_probe.probed else True,
+        def _build_published_payload(final_paths: list[Path]) -> dict[str, Any]:
+            art = _build_artifact_dict(
+                final_paths[0],
+                max_mb=effective_max_mb,
+                clip_range=clip_range,
+                transcoded=transcoded,
+                cached=False,
+                tools=resolved_tools,
+            )
+            return {
+                "artifact": art,
+                "effective_duration_sec": effective_dur,
+            }
+
+        published, index_warnings = publish_artifact_batch(
+            output_dir,
+            [
+                ArtifactPublishItem(
+                    canonical_id=target.source.canonical_id,
+                    command="watch",
+                    params=cache_params,
+                    staged_files=[staged_mp4],
+                    preferred_names=[preferred_name],
+                    payload_builder=_build_published_payload,
+                    reuse_existing=not no_cache,
+                )
+            ],
         )
-        transcoded = True
 
-    artifact = _build_artifact_dict(
-        out_path,
-        max_mb=max_mb,
-        clip_range=clip_range,
-        transcoded=transcoded,
-        cached=False,
-        tools=resolved_tools,
-    )
-    store_artifact_cache(
-        output_dir,
-        canonical_id=target.source.canonical_id,
-        command="watch",
-        params=cache_params,
-        files=[out_path],
-        payload={"artifact": artifact},
-    )
-    if artifact["size_mb"] > max_mb:
+    warnings.extend(index_warnings)
+    pub = published[0]
+    artifact = dict(pub.payload["artifact"])
+    artifact["path"] = str(pub.paths[0])
+    artifact["cached"] = pub.reused_existing
+
+    if artifact["size_mb"] > effective_max_mb:
         warnings.append(
-            f"Final output ({artifact['size_mb']} MB) slightly exceeded --max-mb {max_mb}; "
+            f"Final output ({artifact['size_mb']} MB) slightly exceeded --max-mb {effective_max_mb}; "
             "consider narrowing with --start/--end or lowering --max-height."
         )
 

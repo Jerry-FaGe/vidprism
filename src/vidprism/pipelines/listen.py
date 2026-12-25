@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
 from ..cache import (
-    allocate_artifact_path,
-    build_artifact_cache_key,
+    ArtifactPublishItem,
     clip_cache_tag,
     find_cached_source,
     get_video_cache_dir,
     lookup_artifact_cache,
+    publish_artifact_batch,
     resolve_output_dir,
-    store_artifact_cache,
     touch_cache_meta,
 )
 from ..errors import ErrorCode, ExitCode, VidprismError
@@ -120,7 +120,6 @@ def run_listen(
         "channels": channels,
         "clip": c_tag,
     }
-    cache_key = build_artifact_cache_key(target.source.canonical_id, "listen", cache_params)
 
     # 1. Cache hit check (contract-verified; soft --max-mb warning evaluated dynamically).
     cached_entry = (
@@ -165,12 +164,6 @@ def run_listen(
     else:
         sr_tag = f"_sr{effective_sr}" if sample_rate is not None else ""
         preferred_name = f"listen_{norm_bitrate}{sr_tag}_{ch_tag}_{c_tag}.{audio_format}"
-    out_path = allocate_artifact_path(
-        output_dir,
-        preferred_name,
-        canonical_id=target.source.canonical_id,
-        cache_key=cache_key,
-    )
 
     # Audio encoding requires ffmpeg.
     resolved_tools.require_ffmpeg("listen", "Audio extraction and encoding")
@@ -208,50 +201,67 @@ def run_listen(
                 verbose=verbose,
             )
 
-    # 3. Transcode via ffmpeg.
-    tmp_path = out_path.with_suffix(f".tmp.{audio_format}")
-    args: list[str] = ["-y"]
-    if clip_range is not None and not range_already_applied:
-        args.extend(["-ss", f"{clip_range.start_sec:.3f}"])
-    args.extend(["-i", str(src_path)])
-    if clip_range is not None and not range_already_applied and clip_range.end_sec is not None:
-        span = max(0.1, clip_range.end_sec - clip_range.start_sec)
-        args.extend(["-t", f"{span:.3f}"])
+    # 3. Transcode via ffmpeg into isolated staging dir, then publish atomically under lock.
+    with tempfile.TemporaryDirectory(prefix="vidprism_listen_") as tmp_dir_str:
+        staged_path = Path(tmp_dir_str) / f"staged.{audio_format}"
+        args: list[str] = ["-y"]
+        if clip_range is not None and not range_already_applied:
+            args.extend(["-ss", f"{clip_range.start_sec:.3f}"])
+        args.extend(["-i", str(src_path)])
+        if clip_range is not None and not range_already_applied and clip_range.end_sec is not None:
+            span = max(0.001, clip_range.end_sec - clip_range.start_sec)
+            args.extend(["-t", f"{span:.3f}"])
 
-    args.extend(["-vn", "-ac", str(channels), "-ar", str(effective_sr)])
-    if audio_format == "m4a":
-        args.extend(["-c:a", "aac", "-b:a", norm_bitrate, "-movflags", "+faststart"])
-    elif audio_format == "mp3":
-        args.extend(["-c:a", "libmp3lame", "-b:a", norm_bitrate])
-    else:
-        args.extend(["-c:a", "pcm_s16le"])
-    args.append(str(tmp_path))
+        args.extend(["-vn", "-ac", str(channels), "-ar", str(effective_sr)])
+        if audio_format == "m4a":
+            args.extend(["-c:a", "aac", "-b:a", norm_bitrate, "-movflags", "+faststart"])
+        elif audio_format == "mp3":
+            args.extend(["-c:a", "libmp3lame", "-b:a", norm_bitrate])
+        else:
+            args.extend(["-c:a", "pcm_s16le"])
+        args.append(str(staged_path))
 
-    run_ffmpeg(args, resolved_tools, command="listen", reason="audio track encoding", timeout=600.0)
-    tmp_path.replace(out_path)
+        run_ffmpeg(args, resolved_tools, command="listen", reason="audio track encoding", timeout=600.0)
 
-    probe = probe_media(out_path, tools=resolved_tools)
-    artifact = {
-        "path": str(out_path),
-        "format": audio_format,
-        "size_mb": probe.size_mb,
-        "duration_sec": probe.duration_sec,
-        "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
-        "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
-        "bitrate": reported_bitrate,
-        "sample_rate": effective_sr,
-        "channels": channels,
-        "cached": False,
-    }
-    store_artifact_cache(
-        output_dir,
-        canonical_id=target.source.canonical_id,
-        command="listen",
-        params=cache_params,
-        files=[out_path],
-        payload={"artifact": artifact},
-    )
-    size_warn = _audio_size_warning(probe.size_mb, max_mb, audio_format)
+        def _build_audio_payload(final_paths: list[Path]) -> dict[str, Any]:
+            final_file = final_paths[0]
+            probe = probe_media(final_file, tools=resolved_tools)
+            return {
+                "artifact": {
+                    "path": str(final_file),
+                    "format": audio_format,
+                    "size_mb": probe.size_mb,
+                    "duration_sec": probe.duration_sec,
+                    "duration_hms": format_hms(probe.duration_sec) if probe.duration_sec is not None else None,
+                    "clip_range": clip_range.to_dict(format_hms) if clip_range is not None else None,
+                    "bitrate": reported_bitrate,
+                    "sample_rate": effective_sr,
+                    "channels": channels,
+                    "cached": False,
+                }
+            }
+
+        published, index_warnings = publish_artifact_batch(
+            output_dir,
+            [
+                ArtifactPublishItem(
+                    canonical_id=target.source.canonical_id,
+                    command="listen",
+                    params=cache_params,
+                    staged_files=[staged_path],
+                    preferred_names=[preferred_name],
+                    payload_builder=_build_audio_payload,
+                    reuse_existing=not no_cache,
+                )
+            ],
+        )
+
+    warnings.extend(index_warnings)
+    pub = published[0]
+    artifact = dict(pub.payload["artifact"])
+    artifact["path"] = str(pub.paths[0])
+    artifact["cached"] = pub.reused_existing
+    size_warn = _audio_size_warning(float(artifact["size_mb"]), max_mb, audio_format)
     if size_warn:
         warnings.append(size_warn)
 

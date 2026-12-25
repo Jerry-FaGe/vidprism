@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 from typing import Literal
 
+from ...errors import ErrorCode, ExitCode, VidprismError
+from ...models import ClipRange
+from ...output import format_hms_ms
 from .models import DEFAULT_SCENE_SETTLE_SEC, DensityMode, SelectedFrame
 
 _DENSITY_SEC_PER_FRAME: dict[DensityMode, float] = {
@@ -188,3 +191,38 @@ def select_hybrid_timestamps(
         "scene_hybrid" if any(f.source == "scene" for f in settled) else "uniform_fallback"
     )
     return settled, strategy
+
+
+def resolve_sheet_time_window(
+    clip_range: ClipRange | None,
+    *,
+    total_dur: float,
+    range_already_applied: bool,
+) -> tuple[float, float, float, bool]:
+    """Resolve `(span_start, span_end, display_offset, at_video_end)` for contact-sheet sampling."""
+    if clip_range is not None and not range_already_applied:
+        if total_dur > 0.0 and clip_range.start_sec >= total_dur:
+            raise VidprismError(
+                f"Requested clip start ({format_hms_ms(clip_range.start_sec)}) is at or beyond video duration ({format_hms_ms(total_dur)}).",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
+        span_start = clip_range.start_sec
+        span_end = (
+            min(clip_range.end_sec, total_dur)
+            if (clip_range.end_sec is not None and total_dur > 0.0)
+            else (clip_range.end_sec if clip_range.end_sec is not None else total_dur)
+        )
+        if span_end <= span_start:
+            raise VidprismError(
+                f"Requested clip range ({format_hms_ms(span_start)}-{format_hms_ms(span_end)}) is empty after clamping to video duration ({format_hms_ms(total_dur)}).",
+                code=ErrorCode.INVALID_ARGUMENT,
+                component="frames",
+                exit_code=ExitCode.USAGE,
+            )
+        at_video_end = clip_range.end_sec is None or total_dur <= 0.0 or span_end >= (total_dur - 0.05)
+        return span_start, span_end, 0.0, at_video_end
+
+    display_offset = clip_range.start_sec if (clip_range is not None and range_already_applied) else 0.0
+    return 0.0, total_dur, display_offset, True

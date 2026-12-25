@@ -137,7 +137,7 @@ def test_cli_structured_error_outputs_never_print_traceback(
 
     # Missing ffmpeg on frames -> exit code 3 + install_hint
     missing_tools = MediaTools(ffmpeg_path=None, ffprobe_path=None, ffmpeg_source="missing")
-    monkeypatch.setattr("vidprism.pipelines.frames.detect_media_tools", lambda *a, **kw: missing_tools)
+    monkeypatch.setattr("vidprism.pipelines.frames.pipeline.detect_media_tools", lambda *a, **kw: missing_tools)
     r_ff = runner.invoke(cli, ["frames", str(sample_multiscene_mp4), "--no-cache", "--json"])
     assert r_ff.exit_code == int(ExitCode.MISSING_DEPENDENCY)
     ff_err = json.loads(r_ff.output)

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from ...errors import ErrorCode, ExitCode, VidprismError
+from ...media_tools import MediaTools
+from ...models import ClipRange, CookieConfig, TargetSpec
 
 ImageFormat = Literal["jpg", "png"]
 DensityMode = Literal["auto", "sparse", "dense"]
@@ -72,3 +75,41 @@ def parse_frame_range(value: str) -> FrameRange:
             exit_code=ExitCode.USAGE,
         )
     return FrameRange(start_frame=start_f, end_frame=end_f)
+
+
+@dataclass(frozen=True, slots=True)
+class FrameContext:
+    """Dependencies shared by a single invocation, including resolved directories."""
+
+    target: TargetSpec
+    cookies: CookieConfig
+    tools: MediaTools
+    cache_dir: Path
+    output_dir: Path
+    no_cache: bool
+    verbose: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SheetOptions:
+    """Effective settings used for both sampling and cache identity."""
+
+    cols: int
+    rows: int
+    max_sheets: int
+    density: DensityMode
+    interval_us: int | None
+    scene_threshold: float
+    scene_settle: float
+    tile_width: int
+    clip_range: ClipRange | None
+    frame_range: FrameRange | None
+    img_format: ImageFormat
+
+    @property
+    def interval_sec(self) -> float | None:
+        return self.interval_us / 1_000_000.0 if self.interval_us is not None else None
+
+    @property
+    def capacity(self) -> int:
+        return self.cols * self.rows * self.max_sheets

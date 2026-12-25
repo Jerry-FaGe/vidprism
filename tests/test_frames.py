@@ -223,7 +223,7 @@ def test_frames_remote_range_applied_preserves_original_timestamps(
 ) -> None:
     # Simulate remote `yt-dlp --download-sections` returning a 12s clip starting at original 02:00 (120s).
     monkeypatch.setattr(
-        "vidprism.pipelines.frames._acquire_video_for_frames",
+        "vidprism.pipelines.frames.source.acquire_video",
         lambda *a, **kw: (sample_multiscene_mp4, True),
     )
     spec = resolve_target("BV1RANGEOFF0")

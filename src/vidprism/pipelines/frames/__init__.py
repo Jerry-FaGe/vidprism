@@ -21,7 +21,7 @@ from .models import (
     parse_frame_index,
     parse_frame_range,
 )
-from .pipeline import _acquire_video_for_frames, run_frames
+from .pipeline import run_frames
 from .rendering import _GUTTER, compose_contact_sheet, default_tile_width, should_use_subsecond_labels
 from .sampling import (
     compute_desired_frame_count,
@@ -29,6 +29,7 @@ from .sampling import (
     select_frame_range_indices,
     select_hybrid_timestamps,
 )
+from .source import _acquire_video_for_frames
 
 __all__ = [
     "DEFAULT_SCENE_SETTLE_SEC",

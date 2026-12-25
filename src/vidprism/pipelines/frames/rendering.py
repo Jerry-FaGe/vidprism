@@ -99,9 +99,7 @@ def compose_contact_sheet(
         frame_span = f"F{opened[0][0].frame_index}-F{opened[-1][0].frame_index}  |  "
     else:
         frame_span = ""
-    header_text = (
-        f"Sheet {sheet_index}/{total_sheets}  |  {frame_span}{t_start} - {t_end}  |  {cols}x{rows}  |  {canonical_id}"
-    )
+    header_text = f"Sheet {sheet_index}/{total_sheets}  |  {frame_span}{t_start} - {t_end}  |  {cols}x{rows}  |  {canonical_id}"
     draw.text((12, (_HEADER_HEIGHT - 16) // 2), header_text, fill=_TEXT_COLOR + (255,), font=header_font)
 
     frames_meta: list[dict[str, Any]] = []

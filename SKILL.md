@@ -103,6 +103,9 @@ vidprism clean --older-than 7
   - Or offer to install globally for the user: `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"` (bundles `ffmpeg` via `imageio-ffmpeg`; fallback `pipx`/`pip`).
 - **In-chat Bilibili QR login (non-blocking)**: Never run blocking `vidprism auth login` blindly in a chat turn. Run `vidprism auth login --no-wait`, show `qr_image_path` to the user (or share its path/image), wait for the user to scan & confirm on mobile Bilibili, then call `vidprism auth login --poll <qrcode_key>`.
 - **Degraded output (`status: partial` or `error`)**: Always read `degraded[].code` and `degraded[].fallback`.
+  - `MEDIA_PROBE_FAILED` means the installed tools could not identify the streams. Treat audio and video availability as unknown.
+  - For `CACHE_CLEAN_FAILED`, check `failed_count` and report the entries whose action is `failed`. A partial cleanup can exit successfully.
+  - For `CACHE_PUBLISH_FAILED`, check the diagnostic for any backup paths before retrying. Preserve those backups if rollback failed.
   - `FFMPEG_MISSING` (exit `3`): `info` still works; suggest `uv tool install "vidprism[ffmpeg] @ git+https://github.com/Jerry-FaGe/vidprism.git"` or system `ffmpeg` from `install_hint`.
   - `LONG_VIDEO_GUARDRAIL` (exit `4`): Narrow with `--start`/`--end`, or skim via `frames`/`listen` (only use `--allow-long` when truly needed).
   - `RATE_LIMITED` / `AUTH_REQUIRED`: Offer `vidprism auth login` (or user-provided `--cookies`). Never silently scrape browser cookie databases (`--cookies-from-browser` is strictly opt-in). Pass `--anonymous` to temporarily bypass saved credentials.

@@ -122,3 +122,12 @@ def test_single_frame_mixed_hits_match_cold_and_warm_results(
     assert mixed == cold
     if flag == "--at":
         assert len(mixed["warnings"]) == 1 and "clamped" in mixed["warnings"][0]
+
+
+def test_repeated_frame_selectors_keep_order_and_ignore_empty_fields(sample_multiscene_mp4: Path) -> None:
+    result = CliRunner().invoke(
+        cli,
+        ["frames", str(sample_multiscene_mp4), "--frame", " 4, ,2,", "--frame", "4,0", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    assert [frame["frame_index"] for frame in json.loads(result.output)["frames"]] == [4, 2, 4, 0]

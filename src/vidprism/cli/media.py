@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import click
 
@@ -227,7 +227,7 @@ def listen_cmd(
     cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     clip_range = build_clip_range(start, end)
-    fmt_choice = cast(AudioFormat, cast(Literal["m4a", "mp3", "wav"], audio_format.lower()))
+    fmt_choice = cast(AudioFormat, audio_format.lower())
     return run_listen(
         target_spec,
         cookies=cookie_cfg,

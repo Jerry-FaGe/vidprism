@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import click
 
@@ -19,6 +20,15 @@ from ..pipelines.frames import (
 )
 from ..target import resolve_target
 from .common import build_clip_range, common_target_options, run_structured
+
+
+def _selector_values(items: tuple[str, ...]) -> Iterator[str]:
+    """Expand repeated, comma-separated selectors in request order."""
+    for item in items:
+        for value in item.split(","):
+            value = value.strip()
+            if value:
+                yield value
 
 
 @click.command("frames")
@@ -142,21 +152,11 @@ def frames_cmd(
     cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     clip_range = build_clip_range(start, end)
-    at_timestamps: list[float] = []
-    for raw_item in at_raw:
-        for piece in raw_item.split(","):
-            piece = piece.strip()
-            if piece:
-                at_timestamps.append(parse_timecode(piece))
-    frame_indices: list[int] = []
-    for raw_item in frame_raw:
-        for piece in raw_item.split(","):
-            piece = piece.strip()
-            if piece:
-                frame_indices.append(parse_frame_index(piece))
+    at_timestamps = [parse_timecode(value) for value in _selector_values(at_raw)]
+    frame_indices = [parse_frame_index(value) for value in _selector_values(frame_raw)]
     frame_range = parse_frame_range(frame_range_raw) if frame_range_raw is not None else None
-    fmt_choice = cast(ImageFormat, cast(Literal["jpg", "png"], img_format.lower()))
-    density_choice = cast(DensityMode, cast(Literal["auto", "sparse", "dense"], density.lower()))
+    fmt_choice = cast(ImageFormat, img_format.lower())
+    density_choice = cast(DensityMode, density.lower())
     return run_frames(
         target_spec,
         cookies=cookie_cfg,

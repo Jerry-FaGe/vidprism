@@ -73,16 +73,19 @@ def list_cache_entries(cache_root: Path | None = None) -> list[CacheEntry]:
     for child in sorted(root.iterdir()):
         if not child.is_dir():
             continue
-        size_bytes, latest_mtime = _dir_size_and_mtime(child)
+        try:
+            size_bytes, latest_mtime = _dir_size_and_mtime(child)
+        except FileNotFoundError:
+            continue  # A concurrent clean already removed it.
         last_used = latest_mtime
         meta_file = child / META_FILENAME
         if meta_file.is_file():
             try:
                 data = json.loads(meta_file.read_text(encoding="utf-8"))
-                ts = data.get("last_used_at")
+                ts = data.get("last_used_at") if isinstance(data, dict) else None
                 if isinstance(ts, (int, float)) and ts > 0:
                     last_used = float(ts)
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
         entries.append(
             CacheEntry(
@@ -134,24 +137,25 @@ def clean_cache(
             "age_days": entry.age_days(now),
             "action": "would_delete" if dry_run else "deleted",
         }
-        report_entries.append(detail)
         if not dry_run:
             try:
                 shutil.rmtree(entry.path)
             except OSError as exc:
                 # A locked file can stop rmtree after it has already removed other files.
-                detail.update(action="failed", error=str(exc))
-                failed_count += 1
                 try:
                     residual, _ = _dir_size_and_mtime(entry.path)
                 except FileNotFoundError:
                     continue  # Another process already removed the directory.
                 except OSError:
                     residual = entry.size_bytes  # Could not verify any freed space.
+                detail.update(action="failed", error=str(exc))
+                report_entries.append(detail)
+                failed_count += 1
                 remaining_count += 1
                 remaining_bytes += residual
                 freed_bytes += max(0, entry.size_bytes - residual)
                 continue
+        report_entries.append(detail)
         removed_count += 1
         freed_bytes += entry.size_bytes
 

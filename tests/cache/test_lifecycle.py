@@ -101,3 +101,27 @@ def test_clean_reports_locked_entries_and_continues(
     assert "file in use" in data["entries"][0]["error"]
     assert (locked / "keep.bin").exists()
     assert not (isolated_cache_dir / "local_ready").exists()
+
+
+@pytest.mark.parametrize("meta", [b"[]", b"\xff"])
+def test_unreadable_metadata_falls_back_to_disk_timestamp(meta: bytes) -> None:
+    folder = get_video_cache_dir("local_damaged")
+    (folder / "meta.json").write_bytes(meta)
+    assert clean_cache(older_than_days=7)["remaining_count"] == 1
+    assert clean_cache()["removed_count"] == 1
+
+
+def test_concurrent_clean_does_not_count_already_removed_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vidprism.cache import lifecycle
+
+    get_video_cache_dir("local_gone")
+    delete = lifecycle.shutil.rmtree
+
+    def race(path: Path) -> None:
+        delete(path)  # A different process finished first.
+        delete(path)
+
+    monkeypatch.setattr(lifecycle.shutil, "rmtree", race)
+    report = clean_cache()
+    assert report["failed_count"] == report["removed_count"] == report["remaining_count"] == 0
+    assert not report["entries"]

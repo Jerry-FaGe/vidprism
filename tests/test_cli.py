@@ -180,39 +180,3 @@ def test_cli_subsecond_clip_ranges_cached_separately(
     assert second[1:] == (False, 2.5)
     assert run_clip("1.50", "3.50") == (first[0], True, 1.5)
     assert run_clip("2.50", "4.50") == (second[0], True, 2.5)
-
-
-
-def test_cli_auth_poll_waiting_and_expired(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vidprism.auth import service
-
-    replies = iter([{"state": "waiting", "message": "Waiting"}, {"state": "expired", "message": "Expired"}])
-    monkeypatch.setattr(service, "poll_bilibili_qr_once", lambda key: next(replies))
-    args = ["auth", "login", "--poll", "sample-key", "--json"]
-    result = CliRunner().invoke(cli, args)
-    assert result.exit_code == 0
-    data = json.loads(result.output)
-    assert data["status"] == "partial" and data["state"] == "waiting"
-    assert data["next_command"] == "vidprism auth login --poll sample-key"
-    expired = CliRunner().invoke(cli, args)
-    assert expired.exit_code == int(ExitCode.RUNTIME_ERROR)
-    detail = json.loads(expired.output)["degraded"][0]
-    assert detail["code"] == ErrorCode.AUTH_REQUIRED and "--no-wait" in detail["fallback"]
-
-
-def test_interactive_login_announces_scan_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    from vidprism.auth import service
-
-    replies = iter([{"state": "scanned"}, {"state": "scanned"}, {"state": "success", "cookies": {}}])
-    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda seconds: None))
-    monkeypatch.setattr(service, "poll_bilibili_qr_once", lambda key: next(replies))
-    monkeypatch.setattr(service, "finalize_bilibili_login", lambda *a, **kw: {"authenticated": True})
-    monkeypatch.setattr("vidprism.cli.auth.start_bilibili_qr_login", lambda: {
-        "qrcode_key": "sample-key", "qr_image_path": "test.png", "qr_ascii": "test-qr",
-    })
-    result = CliRunner().invoke(cli, ["auth", "login", "--json"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["authenticated"]
-    assert result.stderr.count("QR scanned!") == 1

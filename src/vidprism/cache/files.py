@@ -6,7 +6,12 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from uuid import uuid4
+
+from ..errors import ErrorCode, VidprismError
 
 
 def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay: float = 0.015) -> None:
@@ -50,3 +55,61 @@ def publish_staged_file(staged: Path, target: Path) -> int:
         except OSError:
             pass
     return target.stat().st_size
+
+
+def _backup(target: Path) -> Path | None:
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        return None
+    backup = target.with_name(f".vidprism_backup.{uuid4().hex}")
+    try:
+        # Publishing replaces the directory entry, so the old inode need not be copied.
+        os.link(target, backup)
+    except OSError:
+        try:
+            shutil.copy2(target, backup)
+        except BaseException:
+            with suppress(OSError):
+                backup.unlink(missing_ok=True)
+            raise
+    return backup
+
+
+@contextmanager
+def file_batch() -> Iterator[Callable[[Path, Path], int]]:
+    """Undo changes on exceptions while the caller still holds the output directory lock."""
+    changes: list[tuple[Path, Path | None]] = []
+
+    def publish(staged: Path, target: Path) -> int:
+        changes.append((target, _backup(target)))
+        return publish_staged_file(staged, target)
+
+    try:
+        yield publish
+    except BaseException as exc:
+        failures: list[str] = []
+        for target, backup in reversed(changes):
+            try:
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                elif target.exists() and backup.samefile(target):
+                    # The replacement itself failed; the original is still in place.
+                    backup.unlink()
+                else:
+                    replace_with_retry(backup, target)
+            except OSError as error:
+                location = f" (backup: {backup})" if backup is not None else ""
+                failures.append(f"{target}{location}: {error}")
+        if failures:
+            raise VidprismError(
+                f"Publication failed ({exc}). Could not roll back: " + "; ".join(failures),
+                code=ErrorCode.CACHE_PUBLISH_FAILED,
+                component="cache",
+            ) from exc
+        raise
+    else:
+        for _, backup in changes:
+            if backup is not None:
+                with suppress(OSError):
+                    backup.unlink()

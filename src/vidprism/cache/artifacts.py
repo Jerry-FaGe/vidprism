@@ -9,16 +9,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..errors import ErrorCode, VidprismError
 from . import index as cache_index
 from . import keys
-from .files import publish_staged_file
+from .files import file_batch
 from .locking import artifact_index_lock
 from .naming import allocate_path_in_index, allocate_prefix_in_index
 
 
 @dataclass(slots=True)
 class ArtifactPublishItem:
-    """One logical artifact entry (1 or more staged files) to publish atomically under lock."""
+    """One logical artifact entry (1 or more staged files) to publish under the directory lock."""
 
     canonical_id: str
     command: str
@@ -35,7 +36,7 @@ class ArtifactPublishItem:
 
 @dataclass(slots=True)
 class PublishedArtifact:
-    """Resolved result after atomic lock-protected publishing or concurrent-hit reuse."""
+    """Resolved result after lock-protected publishing or concurrent-hit reuse."""
 
     paths: list[Path]
     payload: dict[str, Any]
@@ -88,7 +89,7 @@ def publish_artifact_batch(
     output_dir: Path,
     items: list[ArtifactPublishItem],
 ) -> tuple[list[PublishedArtifact], list[str]]:
-    """Atomically allocate paths, move staged files into place, and commit `.vidprism_cache.json` once."""
+    """Publish under one lock and undo file changes if the batch raises before index commit."""
     if not items:
         return [], []
 
@@ -97,8 +98,9 @@ def publish_artifact_batch(
     results: list[PublishedArtifact] = []
     index_warnings: list[str] = []
 
-    with artifact_index_lock(output_dir):
+    with artifact_index_lock(output_dir), file_batch() as publish:
         index = cache_index.load_index(output_dir)
+        replaces_owned = False
         reserved_names: set[str] = set()
         dirty = False
 
@@ -172,7 +174,9 @@ def publish_artifact_batch(
 
             file_sizes: dict[str, int] = {}
             for staged, final_path in zip(item.staged_files, final_paths, strict=True):
-                file_sizes[final_path.name] = publish_staged_file(staged, final_path)
+                if final_path.name in index["file_owners"]:
+                    replaces_owned = True
+                file_sizes[final_path.name] = publish(staged, final_path)
 
             rel_names = [p.name for p in final_paths]
             old_entry = index["entries"].get(key)
@@ -219,6 +223,10 @@ def publish_artifact_batch(
         if dirty:
             save_warn = cache_index.save_index(output_dir, index)
             if save_warn:
+                # New, unindexed files remain usable. Replacing an indexed file without
+                # committing its metadata could serve new bytes with stale payloads.
+                if replaces_owned:
+                    raise VidprismError(save_warn, code=ErrorCode.CACHE_PUBLISH_FAILED, component="cache")
                 index_warnings.append(save_warn)
 
     return results, index_warnings

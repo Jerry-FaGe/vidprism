@@ -82,8 +82,18 @@ def file_batch() -> Iterator[Callable[[Path, Path], int]]:
     changes: list[tuple[Path, Path | None]] = []
 
     def publish(staged: Path, target: Path) -> int:
-        changes.append((target, _backup(target)))
-        return publish_staged_file(staged, target)
+        # Fail fast before creating any backup when the staged file is missing.
+        staged.stat()
+        backup = _backup(target)
+        try:
+            size = publish_staged_file(staged, target)
+        except BaseException:
+            if backup is not None:
+                with suppress(OSError):
+                    backup.unlink(missing_ok=True)
+            raise
+        changes.append((target, backup))
+        return size
 
     try:
         yield publish

@@ -131,3 +131,19 @@ def test_repeated_frame_selectors_keep_order_and_ignore_empty_fields(sample_mult
     )
     assert result.exit_code == 0, result.output
     assert [frame["frame_index"] for frame in json.loads(result.output)["frames"]] == [4, 2, 4, 0]
+
+
+@pytest.mark.parametrize(("flag", "value"), [("--frame", " , "), ("--at", ""), ("--at", " , ")])
+def test_empty_only_frame_selectors_raise_invalid_argument(
+    sample_multiscene_mp4: Path,
+    flag: str,
+    value: str,
+) -> None:
+    result = CliRunner().invoke(
+        cli,
+        ["frames", str(sample_multiscene_mp4), flag, value, "--json"],
+    )
+    assert result.exit_code == 2, result.output
+    data = json.loads(result.output)
+    assert data["status"] == "error"
+    assert data["degraded"][0]["code"] == "INVALID_ARGUMENT"

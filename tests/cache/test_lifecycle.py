@@ -103,7 +103,10 @@ def test_clean_reports_locked_entries_and_continues(
     assert not (isolated_cache_dir / "local_ready").exists()
 
 
-@pytest.mark.parametrize("meta", [b"[]", b"\xff"])
+@pytest.mark.parametrize(
+    "meta",
+    [b"[]", b"\xff", b'{"last_used_at": true}', b'{"last_used_at": Infinity}'],
+)
 def test_unreadable_metadata_falls_back_to_disk_timestamp(meta: bytes) -> None:
     folder = get_video_cache_dir("local_damaged")
     (folder / "meta.json").write_bytes(meta)

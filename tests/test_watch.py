@@ -295,3 +295,26 @@ def test_watch_oversize_soft_budget_reuses_cache_without_reencoding(
     assert second["artifact"]["cached"] is True
     assert second["warnings"]
     assert transcode_calls == 1
+
+
+def test_watch_silent_video_near_eof_never_publishes_zero_stream_mp4(
+    sample_multiscene_mp4: Path,
+    tmp_path: Path,
+) -> None:
+    tools = detect_media_tools()
+    ffmpeg_only = MediaTools(ffmpeg_path=tools.ffmpeg_path, ffprobe_path=None, ffmpeg_source=tools.ffmpeg_source)
+    silent = tmp_path / "silent.mp4"
+    run_ffmpeg(["-y", "-i", str(sample_multiscene_mp4), "-an", "-c:v", "copy", str(silent)], tools)
+
+    spec = resolve_target(str(silent))
+    out_dir = tmp_path / "out_silent"
+    with pytest.raises(VidprismError) as exc_info:
+        run_watch(
+            spec,
+            cookies=CookieConfig(),
+            tools=ffmpeg_only,
+            out_dir=out_dir,
+            clip_range=ClipRange(11.99, 12.01),
+        )
+    assert exc_info.value.code == ErrorCode.TRANSCODE_FAILED
+    assert not (out_dir / ".vidprism_cache.json").exists()

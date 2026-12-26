@@ -260,6 +260,7 @@ def run_watch(
     effective_max_mb = round(float(max_mb), 3)
 
     resolved_tools = detect_media_tools() if tools is None else tools
+    has_probe_tools = resolved_tools.ffmpeg_available or resolved_tools.ffprobe_available
     cache_dir = get_video_cache_dir(target.source.canonical_id, create=True)
     output_dir = resolve_output_dir(target.source.canonical_id, out_dir)
     touch_cache_meta(cache_dir, target.source)
@@ -289,13 +290,14 @@ def run_watch(
     if cached_entry is not None:
         cached_path = output_dir / cached_entry["files"][0]
         cached_probe = probe_media(cached_path, tools=resolved_tools)
+        cached_video_ok = (not has_probe_tools) or cached_probe.has_video
         cached_audio_ok = (
             target.source.kind == "local"
-            or not cached_probe.probed
+            or not has_probe_tools
             or cached_probe.has_audio
             or silent_marker.is_file()
         )
-        if cached_audio_ok:
+        if cached_video_ok and cached_audio_ok:
             cached_payload = cached_entry.get("payload") or {}
             stored_eff_dur = cached_payload.get("effective_duration_sec")
             cached_eff_dur = (
@@ -350,7 +352,9 @@ def run_watch(
         usable_cached_probe = None
         if cached_raw is not None:
             candidate_probe = probe_media(cached_raw, tools=resolved_tools)
-            if not candidate_probe.probed or candidate_probe.has_audio or silent_marker.is_file():
+            if not has_probe_tools or (
+                candidate_probe.has_video and (candidate_probe.has_audio or silent_marker.is_file())
+            ):
                 usable_cached_raw = cached_raw
                 usable_cached_probe = candidate_probe
 
@@ -425,7 +429,7 @@ def run_watch(
                 known_total_duration = src_probe.duration_sec
 
             # Verify downloaded remote video actually carries audio when remote streams have audio.
-            if src_probe.probed and not src_probe.has_audio:
+            if has_probe_tools and not src_probe.has_audio:
                 if remote_has_audio is False:
                     source_dir.mkdir(parents=True, exist_ok=True)
                     silent_marker.write_text("silent\n", encoding="utf-8")
@@ -515,7 +519,7 @@ def run_watch(
             transcoded = True
 
         staged_probe = probe_media(staged_mp4, tools=resolved_tools)
-        if staged_probe.probed and not staged_probe.has_video:
+        if has_probe_tools and not staged_probe.has_video:
             raise VidprismError(
                 "The requested clip produced no video track.",
                 code=ErrorCode.TRANSCODE_FAILED,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import time
 from dataclasses import dataclass
@@ -83,7 +84,12 @@ def list_cache_entries(cache_root: Path | None = None) -> list[CacheEntry]:
             try:
                 data = json.loads(meta_file.read_text(encoding="utf-8"))
                 ts = data.get("last_used_at") if isinstance(data, dict) else None
-                if isinstance(ts, (int, float)) and ts > 0:
+                if (
+                    isinstance(ts, (int, float))
+                    and not isinstance(ts, bool)
+                    and math.isfinite(ts)
+                    and ts > 0
+                ):
                     last_used = float(ts)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass

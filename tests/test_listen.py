@@ -114,3 +114,58 @@ def test_listen_wav_respects_50ms_short_clip(sample_multiscene_mp4: Path) -> Non
     )
     with wave.open(res["artifact"]["path"], "rb") as wf:
         assert wf.getnframes() == round(0.05 * wf.getframerate())
+
+
+@pytest.mark.parametrize("audio_format", ["m4a", "mp3", "wav"])
+def test_listen_compressed_formats_reject_empty_audio_tail(
+    tmp_path: Path,
+    audio_format: str,
+) -> None:
+    from typing import Literal, cast
+
+    from vidprism.media_tools import detect_media_tools, run_ffmpeg
+
+    tools = detect_media_tools()
+    if not tools.ffmpeg_available:
+        pytest.skip("Requires FFmpeg")
+    ffmpeg_only = MediaTools(ffmpeg_path=tools.ffmpeg_path, ffprobe_path=None, ffmpeg_source=tools.ffmpeg_source)
+    # 12s video with a shorter 10s audio track: slicing [11, 11.5] yields an empty audio container.
+    short_audio = tmp_path / "short_audio.mp4"
+    run_ffmpeg(
+        [
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=192x144:r=24:d=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=10",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            str(short_audio),
+        ],
+        tools,
+    )
+    spec = resolve_target(str(short_audio))
+    out_dir = tmp_path / f"out_{audio_format}"
+    with pytest.raises(VidprismError) as exc_info:
+        run_listen(
+            spec,
+            cookies=CookieConfig(),
+            tools=ffmpeg_only,
+            out_dir=out_dir,
+            audio_format=cast(Literal["m4a", "mp3", "wav"], audio_format),
+            clip_range=ClipRange(11.0, 11.5),
+        )
+    assert exc_info.value.code == ErrorCode.TRANSCODE_FAILED
+    assert not (out_dir / ".vidprism_cache.json").exists()

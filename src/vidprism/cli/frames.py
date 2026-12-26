@@ -9,6 +9,7 @@ from typing import Any, cast
 import click
 
 from ..cookies import resolve_cookies
+from ..errors import ErrorCode, ExitCode, VidprismError
 from ..output import parse_timecode
 from ..pipelines.frames import (
     DEFAULT_SCENE_SETTLE_SEC,
@@ -152,8 +153,24 @@ def frames_cmd(
     cookie_cfg = resolve_cookies(cookies_file, cookies_from_browser, anonymous=anonymous)
     target_spec = resolve_target(target, part=part)
     clip_range = build_clip_range(start, end)
-    at_timestamps = [parse_timecode(value) for value in _selector_values(at_raw)]
-    frame_indices = [parse_frame_index(value) for value in _selector_values(frame_raw)]
+    at_values = list(_selector_values(at_raw))
+    if at_raw and not at_values:
+        raise VidprismError(
+            "Expected at least one timestamp for --at (e.g. --at 01:24,02:36).",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    frame_values = list(_selector_values(frame_raw))
+    if frame_raw and not frame_values:
+        raise VidprismError(
+            "Expected at least one 0-indexed frame number for --frame (e.g. --frame 385,386).",
+            code=ErrorCode.INVALID_ARGUMENT,
+            component="frames",
+            exit_code=ExitCode.USAGE,
+        )
+    at_timestamps = [parse_timecode(value) for value in at_values]
+    frame_indices = [parse_frame_index(value) for value in frame_values]
     frame_range = parse_frame_range(frame_range_raw) if frame_range_raw is not None else None
     fmt_choice = cast(ImageFormat, img_format.lower())
     density_choice = cast(DensityMode, density.lower())

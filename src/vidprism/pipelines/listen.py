@@ -98,6 +98,7 @@ def run_listen(
         )
 
     resolved_tools = detect_media_tools() if tools is None else tools
+    has_probe_tools = resolved_tools.ffmpeg_available or resolved_tools.ffprobe_available
     cache_dir = get_video_cache_dir(target.source.canonical_id, create=True)
     output_dir = resolve_output_dir(target.source.canonical_id, out_dir)
     touch_cache_meta(cache_dir, target.source)
@@ -182,7 +183,7 @@ def run_listen(
                 cached_video = find_cached_source(cache_dir, "video")
                 if cached_video is not None:
                     v_probe = probe_media(cached_video, tools=resolved_tools)
-                    if not v_probe.probed or v_probe.has_audio:
+                    if not has_probe_tools or v_probe.has_audio:
                         cached_src = cached_video
         if cached_src is not None:
             src_path = cached_src
@@ -235,7 +236,7 @@ def run_listen(
         run_ffmpeg(args, resolved_tools, command="listen", reason="audio track encoding", timeout=600.0)
 
         probe = probe_media(staged_path, tools=resolved_tools)
-        has_audio = not probe.probed or probe.has_audio
+        has_audio = probe.has_audio if has_probe_tools else True
         if audio_format == "wav":
             try:
                 with wave.open(str(staged_path), "rb") as wav_file:
